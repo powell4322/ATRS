@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -16,6 +17,7 @@ from torch.nn import functional as F
 
 from .api import RankingOracle
 from .data import left_pad
+from .evaluation import synthetic_ranking_at_10
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,7 @@ def distill_epoch(student: nn.Module, optimizer: torch.optim.Optimizer,
     student.train()
     order = list(range(len(samples)))
     rng.shuffle(order)
-    total, n_batches = 0.0, 0
+    batch_losses = []
     for start in range(0, len(order), batch_size):
         part = [samples[i] for i in order[start:start + batch_size]]
         tokens = torch.tensor([left_pad(s.prefix, student.max_len) for s in part], device=device)
@@ -104,9 +106,8 @@ def distill_epoch(student: nn.Module, optimizer: torch.optim.Optimizer,
         optimizer.step()
         if scheduler is not None:
             scheduler.step()
-        total += float(loss.detach())
-        n_batches += 1
-    return total / n_batches
+        batch_losses.append(loss.detach())
+    return float(torch.stack(batch_losses).mean(dtype=torch.float64))
 
 
 def _query(oracle: RankingOracle, prefixes: list[tuple[int, ...]], samples: list[Sample]) -> list[list[int]]:
@@ -122,7 +123,8 @@ def _sample_uniform(rankings: list[list[int]], rng: random.Random) -> list[int]:
 
 def generate_dfme(oracle: RankingOracle, *, n_sequences: int, sequence_len: int,
                   n_items: int, rng: random.Random, batch_size: int = 32,
-                  initial_items: list[int] | None = None) -> list[Sample]:
+                  initial_items: list[int] | None = None,
+                  terminal_samples: list[Sample] | None = None) -> list[Sample]:
     """DFME autoregressive generation and source-style T-1 prefix training."""
     if sequence_len < 2:
         raise ValueError("DFME requires sequence_len >= 2")
@@ -140,7 +142,10 @@ def generate_dfme(oracle: RankingOracle, *, n_sequences: int, sequence_len: int,
             if step + 1 == sequence_len:
                 # Official SAS distillation loader uses prefixes 1..T-1.
                 # Its generator still queries the final prefix; count it.
-                oracle.predict_topk(prefixes)
+                rankings = oracle.predict_topk(prefixes)
+                if terminal_samples is not None:
+                    terminal_samples.extend(Sample(prefix, tuple(ranking))
+                                            for prefix, ranking in zip(prefixes, rankings))
                 break
             rankings = _query(oracle, prefixes, samples)
             if step + 1 < sequence_len:
@@ -161,7 +166,8 @@ def _frequency_choice(ranking: list[int], frequencies: list[int], rng: random.Ra
 
 
 def generate_random(oracle: RankingOracle, *, n_sequences: int, sequence_len: int,
-                    n_items: int, rng: random.Random, batch_size: int = 50) -> list[Sample]:
+                    n_items: int, rng: random.Random, batch_size: int = 50,
+                    terminal_samples: list[Sample] | None = None) -> list[Sample]:
     """Uniform catalog sequences, queried at every prefix as in the paper baseline."""
     samples: list[Sample] = []
     for start in range(0, n_sequences, batch_size):
@@ -171,7 +177,10 @@ def generate_random(oracle: RankingOracle, *, n_sequences: int, sequence_len: in
         for length in range(1, sequence_len + 1):
             prefixes = [tuple(sequence[:length]) for sequence in sequences]
             if length == sequence_len:
-                oracle.predict_topk(prefixes)
+                rankings = oracle.predict_topk(prefixes)
+                if terminal_samples is not None:
+                    terminal_samples.extend(Sample(prefix, tuple(ranking))
+                                            for prefix, ranking in zip(prefixes, rankings))
             else:
                 _query(oracle, prefixes, samples)
     return samples
@@ -189,6 +198,7 @@ def generate_become(oracle: RankingOracle, student: nn.Module,
                     final_phase_epochs: int | None = None, terminal_holdout: bool = False,
                     frequency_policy: str = "sampling_events",
                     phase_rounding: str = "floor",
+                    report_synthetic_validation: bool = False,
                     progress: Callable[[dict], None] | None = None) -> tuple[list[Sample], list[float]]:
     """Feedback phases, low-agreement selection, and rank/frequency sampling.
 
@@ -224,7 +234,9 @@ def generate_become(oracle: RankingOracle, student: nn.Module,
     def train(epochs, phase):
         terminals = {tuple(sequence) for sequence in sequences}
         training = [sample for sample in samples if sample.prefix not in terminals] if terminal_holdout else samples
+        phase_started = time.perf_counter()
         for epoch in range(epochs):
+            epoch_started = time.perf_counter()
             losses.append(distill_epoch(
                 student, optimizer, training, "become", batch_size=batch_size,
                 device=device, rng=rng, margin_rank=margin_rank, margin_neg=margin_neg, beta=beta,
@@ -233,8 +245,16 @@ def generate_become(oracle: RankingOracle, student: nn.Module,
                 negative_sampling=negative_sampling,
             ))
             if progress is not None:
-                progress({"phase": phase, "epoch": epoch + 1, "epochs": epochs,
-                          "loss": losses[-1], "training_rows": len(training)})
+                values = {"phase": phase, "epoch": epoch + 1, "epochs": epochs,
+                          "loss": losses[-1], "training_rows": len(training)}
+                if report_synthetic_validation and terminal_holdout and epoch + 1 == epochs:
+                    by_prefix = {sample.prefix: sample for sample in samples if sample.prefix in terminals}
+                    held_out = [by_prefix[tuple(sequence)] for sequence in sequences]
+                    values.update(synthetic_ranking_at_10(student, held_out, device=device, batch_size=batch_size))
+                now = time.perf_counter()
+                values["epoch_seconds"] = now - epoch_started
+                values["eta_seconds"] = (now - phase_started) / (epoch + 1) * (epochs - epoch - 1)
+                progress(values)
 
     def extend(targets: dict[int, int], cached_rankings: dict[int, list[int]] | None = None) -> None:
         # Start the next phase from the already-labelled terminal prefix.

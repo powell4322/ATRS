@@ -29,6 +29,34 @@ BASH
 
 按 `Ctrl+B` 再按 `D` 可退出 tmux 界面，回来用 `tmux attach -t atrs-gro`。任务中断后直接在项目目录运行 `bash scripts/run_gro_400.sh`，已完成的组通过校验后会跳过。
 
+## 分开跑 Random、DFME 和 BECOME
+
+复用已解包的教师。若上一轮仍在同一实例训练，先结束旧训练。新一轮用单独的 `tmux` 会话。
+
+```bash
+tmux new -s atrs-gro100
+```
+
+进入会话后更新仓库一次。
+
+```bash
+cd ~/workspace/ATRS-gro-ml1m-42 && git pull --ff-only
+```
+
+按需要一次运行一个命令。三个任务沿用同一 Git 提交，避免归档出自不同版本。
+
+- Random 用 `bash scripts/run_gro_100.sh random`
+- DFME 用 `bash scripts/run_gro_100.sh dfme`
+- BECOME 用 `bash scripts/run_gro_100.sh become`
+
+Random 和 DFME 在第 20、40、60、80、100 轮显示合成验证 R@10 和 NDCG@10。第 20 轮建立 `*_best.pt`，之后按 NDCG@10 提升更新。默认跑满 100 轮。可用 `surrogate_validation.patience_checks` 设置连续多少次验证无提升时早停。BECOME 沿用各阶段轮次，在阶段末显示两项合成验证指标。每组结束时终端显示真实测试集的全物品指标。
+
+逐轮显示 loss、用时和 ETA。BECOME 的 ETA 对应当前阶段，Random 和 DFME 对应当前代理。每组完成后更新 `result/gro_100/ml1m_sasrec_seed42/` 和 `gro-ml1m-sasrec-seed42-e100.tar.gz`，里面有已经完成的组。Random 和 DFME 的 SVG 曲线可以从日志生成。
+
+```bash
+python scripts/plot_training.py runs/gro_100/ml1m_sasrec_seed42/logs/student_gro_random.jsonl
+```
+
 ## 本机检查
 
 在本地项目根目录用 PowerShell 执行。

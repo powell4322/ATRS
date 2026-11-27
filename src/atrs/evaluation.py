@@ -10,6 +10,26 @@ from .data import Split, left_pad
 
 
 @torch.no_grad()
+def synthetic_ranking_at_10(model, samples, *, device: str, batch_size: int) -> dict[str, float]:
+    """Rank the teacher's first item within its returned candidates on held-out synthetic prefixes."""
+    if not samples:
+        raise ValueError("synthetic validation requires held-out prefixes")
+    model.eval()
+    totals = torch.zeros(2, device=device)
+    for start in range(0, len(samples), batch_size):
+        part = samples[start:start + batch_size]
+        tokens = torch.tensor([left_pad(sample.prefix, model.max_len) for sample in part], device=device)
+        candidates = torch.tensor([sample.ranking for sample in part], device=device)
+        scores = model.next_scores(tokens).gather(1, candidates)
+        # Stable ranking would break ties in candidate order, where the reference is first.
+        ranks = (scores[:, 1:] > scores[:, :1]).sum(dim=1) + 1
+        hits = ranks.le(10)
+        totals += torch.stack((hits.sum(), (hits / torch.log2(ranks + 1)).sum()))
+    recall, ndcg = (totals / len(samples)).tolist()
+    return {"synthetic_recall@10": recall, "synthetic_ndcg@10": ndcg}
+
+
+@torch.no_grad()
 def evaluate(model, split: Split, *, mode: str, fold: str = "test",
              teacher=None, sampled_negatives: int = 100,
              seed: int = 42, device: str = "cpu", batch_size: int = 128,

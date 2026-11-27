@@ -36,7 +36,7 @@
 
 每用户的最后一项作 test，倒数第二项作 valid，其他事件作 train。Teacher 可以用自有 train 训练、valid 选 best。攻击者仅知道公开物品目录、返回的有序 ID 和自己的合成前缀。
 
-外部 Surrogate 训练、超参数选择、早停和阶段反馈均不得使用真实 train/valid/test 标签、真实人气、目标 logits、梯度或参数。BECOME 的反馈只用合成终端前缀的排序一致性。固定攻击配置适用于所有防御条件，Surrogate 使用预定训练轮数与最终权重。目标的真实 test 只在冻结模型后的独立最终评价读取。
+外部 Surrogate 训练、超参数选择、早停和阶段反馈均不得使用真实 train/valid/test 标签、真实人气、目标 logits、梯度或参数。BECOME 的反馈只用合成终端前缀的排序一致性。同一攻击跨防御使用同一套训练与选权重规则。目标的真实 test 只在冻结模型后的独立最终评价读取。
 
 防御方内部 Student 与攻击 Surrogate 独立初始化。A 的 train-only 参考数据只属于防御端。历史 T1/T5 的真实 valid 分析属于机制诊断，产物带诊断标记，不能回流正式攻击的配置选择。
 
@@ -69,6 +69,7 @@ GRO 属于训练时防御，其 Target 效用来自实际部署的 GRO teacher�
 | ATRS 正式配置 | configs/formal/ml1m_sasrec_seed42.json、seed43.json、seed44.json |
 | 当前已训练教师的配置 | configs/gro_first/ml1m_sasrec_seed42.json |
 | 当前代理配置 | configs/gro_400/ml1m_sasrec_seed42.json，复用已有教师，Random/DFME 各 400 轮，BECOME 沿用阶段设置 |
+| 下轮合成验证配置 | configs/gro_100/ml1m_sasrec_seed42.json，Random/DFME 各 100 轮，每 20 轮验证并保留最佳权重 |
 
 来源链接为 [DFME 论文](https://arxiv.org/abs/2109.01165)、[DFME 固定代码](https://github.com/Yueeeeeeee/RecSys-Extraction-Attack/tree/47f841b708eb25d3aa996aefcbdfba6b713741b3)、[BECOME 论文](https://doi.org/10.1145/3746252.3761032)、[BECOME 固定代码](https://github.com/Loche2/BECOME/tree/83355ef723e16ca826d013c23938f51f0e0b453e)、[GRO 论文](https://arxiv.org/abs/2310.16335)。
 
@@ -132,7 +133,7 @@ BECOME 未明确 warmup。其 §5.1.5 给出 rho_init=0.1、N=8、Gamma=0.5、al
 | GRO 追加 epochs | 最多 1000，patience=30 | 原论文继续训练至收敛，1000 为本项目上限 |
 | GRO 追加训练 scheduler / warmup | constant / 0 | 现有 ATRS 追加训练行为，在正式 JSON 单独显式记录 |
 | Random / DFME Surrogate epochs | 400 | 当前运行预算。历史 gro_first 配置为 1000 轮 |
-| Surrogate checkpoint | 固定训练后的末权重 | 沿用现有实现，选择过程不读取真实 valid/test |
+| Surrogate checkpoint | gro_400 用 400 轮末权重，gro_100 用 100 轮内五个验证点中的最佳权重 | 真实 test 在选定权重后用于最终评价 |
 | GRO rank/negative/swap margin | 0.5/0.5/0.5 | 现有 ATRS，GRO 原始超参数精确对应 TBD |
 | GRO swap_weight | 0.01 | 现有 ATRS，保持可追溯工程选择 |
 | Sliding fraction | 0.5 | 官方 utils.py，窗口边界与上游存在细节差异 |
@@ -154,4 +155,4 @@ BECOME 未明确 warmup。其 §5.1.5 给出 rho_init=0.1、N=8、Gamma=0.5、al
 | 正式资源计数 | [api.py](../src/atrs/api.py) 的 QueryCounts、RankingOracle |
 | 正式完整运行 / 聚合 | [run_formal.py](../scripts/run_formal.py)、[export_results.py](../scripts/export_results.py) |
 
-教师使用真实验证集 NDCG@10 早停，外部代理按配置训练并保存末权重。需要比较新预算时，先用独立运行并记录配置。结果 JSON 保留代码、数据、配置、模型和查询的身份，用于后续复用和配对。
+教师按真实验证集 NDCG@10 早停。gro_100 用已查询的合成序列终端验证。候选集是目标返回的 Top-100，目标排第一的物品作为相关项。Random、DFME 每 20 轮计算 R@10 和 NDCG@10，以 NDCG@10 选最佳权重。BECOME 每阶段末显示同样的合成验证指标，训练与反馈规则沿用原配置。真实测试集采用 Full Ranking。结果 JSON 记录最佳轮次、实际训练轮次和轮次上限。同一种代理跨防御使用同一配置，100 轮与 400 轮分开记录，因为预算、学习率计划和选权重规则不同。

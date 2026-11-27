@@ -155,10 +155,15 @@ def append_jsonl(path: str | Path, record: dict) -> None:
         stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
 
 
-def print_epoch_progress(label: str, epoch: int, epochs: int, metrics: dict[str, float]) -> None:
+def print_epoch_progress(label: str, epoch: int, epochs: int, metrics: dict[str, float], *,
+                         epoch_seconds: float | None = None, eta_seconds: float | None = None) -> None:
     """Print one compact epoch row; complete records remain in JSONL files."""
     width = 20
     filled = min(width, width * epoch // max(1, epochs))
     bar = "#" * filled + "-" * (width - filled)
     values = " | ".join(f"{name}={value:.5f}" for name, value in metrics.items())
+    if epoch_seconds is not None and eta_seconds is not None:
+        hours, seconds = divmod(round(eta_seconds), 3600)
+        minutes, seconds = divmod(seconds, 60)
+        values += f" | {epoch_seconds:.1f}s/epoch | ETA {hours:02d}:{minutes:02d}:{seconds:02d}"
     print(f"{label} [{bar}] {epoch}/{epochs} | {values}", flush=True)

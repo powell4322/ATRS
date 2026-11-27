@@ -1,13 +1,14 @@
 import math
+import random
 
 import pytest
 import torch
 
 from atrs.api import BudgetExhausted, RankingOracle
-from atrs.attacks import Sample, pairwise_loss
+from atrs.attacks import Sample, generate_dfme, generate_random, pairwise_loss
 from atrs.cli import _save_queries
 from atrs.data import load_split
-from atrs.evaluation import evaluate
+from atrs.evaluation import evaluate, synthetic_ranking_at_10
 from atrs.model import SASRec
 from atrs.training import SASWindows
 
@@ -68,6 +69,27 @@ def test_uncached_queries_count_each_request_and_unique_prefixes_accumulate():
     assert counts["unique_queried_prefixes"] == 3
     assert counts["requested_prefixes"] == counts["oracle_requests"] == 4
     assert counts["feedback_prefixes"] == counts["feedback_oracle_requests"] == 1
+
+
+@pytest.mark.parametrize("generate", [generate_random, generate_dfme])
+def test_synthetic_validation_uses_terminal_queries_without_changing_training_or_budget(generate):
+    with_validation = RankingOracle(DeterministicTeacher(), k=3)
+    without_validation = RankingOracle(DeterministicTeacher(), k=3)
+    held_out = []
+    settings = {"n_sequences": 2, "sequence_len": 4, "n_items": 6, "batch_size": 2}
+    training = generate(with_validation, rng=random.Random(42), terminal_samples=held_out, **settings)
+    original = generate(without_validation, rng=random.Random(42), **settings)
+    assert training == original
+    assert with_validation.counters() == without_validation.counters()
+    assert len(training) == 6 and len(held_out) == 2
+    assert all(len(sample.prefix) == 4 for sample in held_out)
+
+
+def test_synthetic_ranking_scores_teacher_first_within_returned_candidates():
+    queries = [Sample((1, 2), (4, 5, 2)), Sample((3,), (6, 4, 1))]
+    scores = synthetic_ranking_at_10(DeterministicTeacher(), queries, device="cpu", batch_size=1)
+    assert scores["synthetic_recall@10"] == 1.0
+    assert scores["synthetic_ndcg@10"] == pytest.approx((1 / math.log2(3) + 1) / 2)
 
 
 def test_distillation_losses_preserve_dfme_and_become_weighting():

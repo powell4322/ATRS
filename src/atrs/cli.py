@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader
 from .api import RankingOracle
 from .attacks import distill_epoch, generate_become, generate_dfme, generate_random
 from .data import load_split
-from .evaluation import evaluate
+from .evaluation import evaluate, synthetic_ranking_at_10
 from .gro import gro_step
 from .model import SASRec
 from .training import (SASWindows, append_jsonl, git_commit, load_checkpoint,
@@ -41,6 +41,14 @@ def _configuration(path: str) -> dict:
         for attack in ("random", "dfme"):
             if config["attacks"][attack].get("scheduler", "constant") not in {"constant", "linear_warmup_decay"}:
                 raise ValueError(f"unsupported scheduler for {attack}")
+    if "surrogate_validation" in config:
+        settings = config["surrogate_validation"]
+        validation_every = settings["every"]
+        patience = settings.get("patience_checks")
+        if type(validation_every) is not int or validation_every < 1:
+            raise ValueError("surrogate validation interval must be a positive integer")
+        if patience is not None and (type(patience) is not int or patience < 1):
+            raise ValueError("surrogate patience_checks must be a positive integer or null")
     if "teacher_config" in config:
         source = Path(config["teacher_config"])
         teacher = json.loads(source.read_text(encoding="utf-8"))
@@ -263,6 +271,15 @@ def _run_attack(config: dict, split, defense: str, attack: str,
         raise ValueError("defended teacher has a different or unrecorded clean parent")
     formal = config.get("protocol") == "unified-defense-v1"
     settings = config["attacks"][attack]
+    proxy_validation = config.get("surrogate_validation") if attack in {"random", "dfme"} else None
+    validation_summary = None
+    out = run_root / "checkpoints" / f"student_{defense}_{attack}.pt"
+    best_path = out.with_name(f"{out.stem}_best.pt")
+    if proxy_validation is not None and best_path.exists():
+        raise FileExistsError(f"saved surrogate best checkpoint exists for {defense}/{attack}; "
+                              "use a new run_root to start fresh")
+    checkpoint_identity = {"attack": attack, "defense": defense, "data_sha256": split.source_sha256,
+                           "config_sha256": config["_config_sha256"], "teacher_sha256": teacher_sha256}
     torch.manual_seed(config["seed"] + 2001)
     student = _model(config, split.n_items).to(device)
     optimizer = source_optimizer(student, lr=settings["lr"],
@@ -281,29 +298,49 @@ def _run_attack(config: dict, split, defense: str, attack: str,
                            batch_size=api["batch_size"], cache=api.get("cache", True), device=device)
     rng = random.Random(config["seed"] + 3001)
     start = time.perf_counter()
+    progress_log = run_root / "logs" / f"student_{defense}_{attack}.jsonl"
 
     def log_progress(values):
         record = {"event": "attack_epoch", "defense": defense, "attack": attack,
                   "seed": config["seed"], "training_steps": training_steps,
                   "seconds": time.perf_counter() - start, **values}
-        append_jsonl(run_root / "logs" / f"student_{defense}_{attack}.jsonl", record)
+        append_jsonl(progress_log, record)
         label = f"{defense}/{attack}"
         if values["phase"] is not None:
             label += f" phase={values['phase']}"
-        print_epoch_progress(label, values["epoch"], values["epochs"], {"loss": values["loss"]})
+        metrics = {"loss": values["loss"]}
+        if "synthetic_recall@10" in values:
+            metrics["synthetic R@10"] = values["synthetic_recall@10"]
+            metrics["synthetic NDCG@10"] = values["synthetic_ndcg@10"]
+        print_epoch_progress(label, values["epoch"], values["epochs"], metrics,
+                             epoch_seconds=values.get("epoch_seconds"), eta_seconds=values.get("eta_seconds"))
     if attack in {"random", "dfme"}:
         generator = generate_random if attack == "random" else generate_dfme
+        terminal_samples = [] if proxy_validation is not None else None
+        print(f"{defense}/{attack} | preparing synthetic training data", flush=True)
         samples = generator(oracle, n_sequences=settings["n_sequences"],
                                 sequence_len=settings["sequence_len"],
                                 n_items=split.n_items, rng=rng,
-                                batch_size=settings["generation_batch_size"])
+                                batch_size=settings["generation_batch_size"], terminal_samples=terminal_samples)
+        generation_seconds = time.perf_counter() - start
+        append_jsonl(progress_log, {"event": "attack_generation", "seconds": generation_seconds,
+                                    "training_rows": len(samples)})
+        print(f"{defense}/{attack} | {len(samples):,} training rows | generation {generation_seconds:.1f}s",
+              flush=True)
         scheduler = None
         if settings.get("scheduler") == "linear_warmup_decay":
             total_steps = settings["epochs"] * ((len(samples) + settings["batch_size"] - 1) // settings["batch_size"])
             scheduler = linear_warmup_decay(optimizer, warmup_steps=settings["warmup_steps"],
                                             total_steps=total_steps)
         losses = []
-        for epoch in range(settings["epochs"]):
+        best_epoch = 0
+        best_ndcg = -1.0
+        best_recall = 0.0
+        checks_without_improvement = 0
+        epoch_limit = settings["epochs"]
+        training_started = time.perf_counter()
+        for epoch in range(1, epoch_limit + 1):
+            epoch_started = time.perf_counter()
             losses.append(distill_epoch(
                 student, optimizer, samples, attack,
                 batch_size=settings["batch_size"], device=device, rng=rng,
@@ -311,8 +348,40 @@ def _run_attack(config: dict, split, defense: str, attack: str,
                 negative_sampling=settings.get("negative_sampling", "outside_topk"),
                 scheduler=scheduler,
             ))
-            log_progress({"phase": None, "epoch": epoch + 1, "epochs": settings["epochs"],
-                          "loss": losses[-1], "training_rows": len(samples)})
+            progress = {"phase": None, "epoch": epoch, "epochs": epoch_limit,
+                        "loss": losses[-1], "training_rows": len(samples),
+                        "learning_rate": optimizer.param_groups[0]["lr"]}
+            stop = False
+            if proxy_validation is not None and (epoch % proxy_validation["every"] == 0 or epoch == epoch_limit):
+                metrics = synthetic_ranking_at_10(student, terminal_samples, device=device,
+                                                  batch_size=config["training"]["eval_batch_size"])
+                progress.update(metrics)
+                ndcg = metrics["synthetic_ndcg@10"]
+                if ndcg > best_ndcg:
+                    best_ndcg = ndcg
+                    best_recall = metrics["synthetic_recall@10"]
+                    best_epoch = epoch
+                    checks_without_improvement = 0
+                    save_checkpoint(best_path, model=student, optimizer=optimizer, epoch=epoch,
+                                    metadata={**checkpoint_identity, **metrics}, scheduler=scheduler)
+                else:
+                    checks_without_improvement += 1
+                progress["best_epoch"] = best_epoch
+                patience = proxy_validation.get("patience_checks")
+                stop = patience is not None and checks_without_improvement >= patience
+            now = time.perf_counter()
+            progress["epoch_seconds"] = now - epoch_started
+            progress["eta_seconds"] = 0.0 if stop else (now - training_started) / epoch * (epoch_limit - epoch)
+            log_progress(progress)
+            if stop:
+                break
+        if proxy_validation is not None:
+            out = best_path
+            load_checkpoint(out, model=student, restore_rng=False)
+            validation_summary = {"rows": len(terminal_samples), "best_epoch": best_epoch,
+                                  "best_recall@10": best_recall,
+                                  "best_ndcg@10": best_ndcg, "completed_epochs": len(losses),
+                                  "epoch_limit": epoch_limit}
     elif attack == "become":
         samples, losses = generate_become(oracle, student, optimizer,
                                           n_sequences=settings["n_sequences"],
@@ -326,6 +395,7 @@ def _run_attack(config: dict, split, defense: str, attack: str,
                                           batch_size=settings["batch_size"], device=device,
                                           margin_rank=settings["margin_rank"],
                                           margin_neg=settings["margin_neg"], beta=settings["beta"],
+                                          report_synthetic_validation="surrogate_validation" in config,
                                           progress=log_progress,
                                           **{key: settings[key] for key in (
                                               "phase_mean", "phase_std", "feedback_k",
@@ -335,16 +405,13 @@ def _run_attack(config: dict, split, defense: str, attack: str,
     else:
         raise ValueError(attack)
     handle.remove()
+    print(f"{defense}/{attack} | saving queries and evaluating full ranking", flush=True)
     query_path = run_root / "queries" / f"{defense}_{attack}.jsonl.gz"
     query_sha256 = _save_queries(query_path, samples)
-    out = run_root / "checkpoints" / f"student_{defense}_{attack}.pt"
-    save_checkpoint(out, model=student, optimizer=optimizer, epoch=len(losses),
-                    metadata={"attack": attack, "defense": defense,
-                              "data_sha256": split.source_sha256,
-                              "config_sha256": config["_config_sha256"],
-                              "teacher_sha256": teacher_sha256,
-                              "query_dataset_sha256": query_sha256,
-                              "oracle_counts": oracle.counters()})
+    if validation_summary is None:
+        save_checkpoint(out, model=student, optimizer=optimizer, epoch=len(losses),
+                        metadata={**checkpoint_identity, "query_dataset_sha256": query_sha256,
+                                  "oracle_counts": oracle.counters()})
     teacher_metrics = evaluate(teacher, split, mode="full", teacher=None,
                                device=device, batch_size=config["training"]["eval_batch_size"])
     student_metrics = evaluate(student, split, mode="full", teacher=reference if formal else teacher,
@@ -379,13 +446,15 @@ def _run_attack(config: dict, split, defense: str, attack: str,
               "distillation_loss_by_epoch": losses,
               "last_distillation_loss": losses[-1] if losses else None,
               "seconds": time.perf_counter() - start}
+    if validation_summary is not None:
+        result["synthetic_validation"] = validation_summary
     path = run_root / "results" / f"{defense}_{attack}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(
         f"{defense}/{attack} complete | Target R@10={teacher_metrics['recall@10']:.5f} "
-        f"N@10={teacher_metrics['ndcg@10']:.5f} | Surrogate R@10={student_metrics['recall@10']:.5f} "
-        f"N@10={student_metrics['ndcg@10']:.5f} Agr@10={student_metrics['agr@10']:.5f}",
+        f"NDCG@10={teacher_metrics['ndcg@10']:.5f} | Surrogate R@10={student_metrics['recall@10']:.5f} "
+        f"NDCG@10={student_metrics['ndcg@10']:.5f} Agr@10={student_metrics['agr@10']:.5f}",
         flush=True,
     )
 

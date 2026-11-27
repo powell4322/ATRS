@@ -13,6 +13,7 @@ import torch
 from atrs.cli import _configuration, _identity
 from atrs.training import git_commit
 from export_results import publish
+from plot_training import write_training_plot
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,6 +108,13 @@ def main() -> None:
         archive = ROOT / "result" / Path(filename).parent.name / Path(filename).stem
         publish(ROOT / filename, archive.parent / "SUMMARY.md", archive,
                 defenses=defenses, attacks=attacks)
+        if "surrogate_validation" in config:
+            for defense in defenses:
+                for attack in attacks:
+                    if attack in {"random", "dfme"}:
+                        log = logs / f"student_{defense}_{attack}.jsonl"
+                        if log.is_file():
+                            write_training_plot(log, archive / f"{defense}_{attack}_training.svg")
 
 
 if __name__ == "__main__":
