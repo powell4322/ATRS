@@ -1,4 +1,4 @@
-"""Publish validated result JSON to result/ and analysis to docs/."""
+"""Publish validated result JSON and generated summaries under result/."""
 from __future__ import annotations
 
 import argparse
@@ -138,10 +138,8 @@ def write_formal_report(report: Path, archive_root: Path) -> None:
     if len(identities) != len(set(identities)):
         raise ValueError("duplicate seed/attack/defense cells in the aggregate archive")
     lines = [
-        "# 08 实验结果与分析", "",
-        "[00 导航](00_INDEX.md) · [04 实验协议](04_EXPERIMENT_PROTOCOL.md) · [07 进度](07_PROGRESS.md)", "",
+        "# 正式实验汇总", "",
         "以下数值来自已归档的真实运行。主 Agreement 以原始未保护 Target 为参照。", "",
-        "当前页面列出已完成的所选防御任务，未执行的 cell 由进度页记录。Ours 等待后续研究方案确定。", "",
         "| Seed | Attack | Defense | Target Recall@10 | Target NDCG@10 | Surrogate Recall@10 | Surrogate NDCG@10 | Agreement@10 | 结果 |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
@@ -251,10 +249,6 @@ def publish(config_path: Path, report: Path, archive: Path, *, defenses=None, at
     lines = [
         "# 08 实验结果与分析",
         "",
-        "<!-- doc-nav:start -->",
-        "[00 导航](00_INDEX.md) · [09 待确认](09_IMPLEMENTATION_AND_TBD.md)",
-        "<!-- doc-nav:end -->",
-        "",
         "<!-- doc-toc:start -->",
         "**本页目录**",
         "",
@@ -310,8 +304,6 @@ def publish(config_path: Path, report: Path, archive: Path, *, defenses=None, at
         "",
         f"Machine-readable provenance: [manifest.json]({Path(os.path.relpath(archive / 'manifest.json', report.parent)).as_posix()}).",
         "",
-        "Data, protocol and implementation differences are documented in [05](05_DATA_AND_BUDGET.md), [04](04_EXPERIMENT_PROTOCOL.md) and [03](03_CONFIGURATION_AUDIT.md).",
-        "",
     ]
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text("\n".join(lines), encoding="utf-8")
@@ -330,7 +322,7 @@ def main() -> None:
     formal = config.get("protocol") == "unified-defense-v1"
     stage = config_path.parent.name if formal else "phase1"
     archive = Path(args.archive) if args.archive else ROOT / "result" / stage / config_path.stem
-    default_report = ROOT / "docs/08_RESULTS.md" if formal else archive / "ANALYSIS.md"
+    default_report = archive.parent / "SUMMARY.md" if formal else archive / "ANALYSIS.md"
     report = Path(args.report) if args.report else default_report
     publish(config_path, report.resolve(), archive.resolve(), defenses=args.defenses, attacks=args.attacks)
     print(f"published validated results to {report}")

@@ -1,15 +1,6 @@
-# 05 数据与预算审计
+# 04 数据集与预处理
 
-[00 导航](00_INDEX.md) · [06 命令](06_COMMANDS.md) · [09 待确认](09_IMPLEMENTATION_AND_TBD.md) · [上一页 04](04_EXPERIMENT_PROTOCOL.md) · [下一页 06](06_COMMANDS.md)
-
-**本页目录**
-
-- [三个输入文件](#section-1)
-- [官方仓库如何获取数据](#section-2)
-- [Data-free 边界](#section-3)
-- [预算账本](#section-4)
-
-<a id="section-1"></a>
+[研究概览](00_OVERVIEW.md)
 
 ## 三个输入文件
 
@@ -31,15 +22,11 @@ Git 只跟踪下表三个原始文本。Video 和 wikipedia 等其他本地文�
 
 ML-1M 留一后为 987531 个 train 事件，6040 个 valid 和 6040 个 test。论文数据统计与当前文本并非逐项相同，正式论文需报告本项目的实际统计。扩展 Steam/Beauty 前确定短用户与最低交互数规则，派生预处理和重映射写入新文件并保存 metadata。
 
-<a id="section-2"></a>
-
 ## 官方仓库如何获取数据
 
 两个作者仓库都在 datasets 子目录提供下载和预处理。ML-1M 读取 GroupLens ratings.dat，Beauty 读取 SNAP ratings_Beauty.csv，Steam 读取 UCSD steam_reviews.json.gz。预处理执行 item/user 频次过滤、密集 ID 映射，再按 timestamp 和 item ID 排序并留一，缓存为含 train/val/test/umap/smap 的 dataset.pkl。原配置 min_uc=min_sc=5。这里的单次过滤顺序和任意 set 迭代重映射也可能影响与已有文本的字节一致性。 [DFME datasets](https://github.com/Yueeeeeeee/RecSys-Extraction-Attack/tree/47f841b708eb25d3aa996aefcbdfba6b713741b3/datasets) · [BECOME datasets](https://github.com/Loche2/BECOME/tree/83355ef723e16ca826d013c23938f51f0e0b453e/datasets)
 
 当前正式防御比较直接复用本仓库三份冻结文本，避免每个攻击反复下载和预处理。所有防御条件使用同一文本、同一 split 和目录。需要补原始来源时，在项目本地下载和缓存原件，再生成有明确映射和 hash 的派生数据版本。
-
-<a id="section-3"></a>
 
 ## Data-free 边界
 
@@ -55,8 +42,6 @@ ML-1M 留一后为 987531 个 train 事件，6040 个 valid 和 6040 个 test。
 负采样的 source_softmax 策略只由公开目录大小和返回 Top-K 构造，复现了作者源码中置零再 softmax 的分布。该分布仍会抽到 pad/Top-K，审计在 03 解释此差异。BECOME 的频次是查询中观察到的物品计数。真实用户 test 标签只在模型冻结后的离线 evaluator 读取。
 
 作者仓库的 distill.py 会构造真实 test_loader 并把它保存在 trainer 对象里，生成和蒸馏代码与最终评价处于同一进程。已检查的阶段 validate 使用 dis_val_loader，即由合成序列终端和目标排序生成的验证集；真实 test_loader 在训练完成后的 test 函数中遍历。对象持有 test_loader 本身不足以说明发生了标签泄露，仍需逐条调用核查。当前 ATRS 正式生成与蒸馏函数只接收 oracle、公开目录、合成数据和配置，真实测试读取集中在攻击训练完成后的 evaluate。原型诊断若使用真实 valid 结果，必须保持防御方分析用途并保留相应标记。
-
-<a id="section-4"></a>
 
 ## 预算账本
 

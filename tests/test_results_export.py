@@ -48,7 +48,6 @@ def test_results_are_published_only_for_a_consistent_complete_matrix(tmp_path):
     assert "Status: complete six-cell" in published
     assert "## Descriptive differences" in published
     assert "# 08 实验结果与分析" in published
-    assert "[00 导航](00_INDEX.md)" in published
     assert '[Descriptive differences](#section-1)' in published
     assert '<a id="section-1"></a>' in published
     assert "../result/phase1/ml1m_sasrec_seed42/manifest.json" in published
@@ -95,9 +94,12 @@ def test_formal_results_require_clean_reference_and_support_nominal_budgets(tmp_
                              "ndcg@10": 0.1, "agr@10": 0.4}, "training_steps": 1000,
         }
         (source / f"{defense}_{attack}.json").write_text(json.dumps(result), encoding="utf-8")
-    report = tmp_path / "docs/08_RESULTS.md"
     archive = tmp_path / "result/formal/ml1m_sasrec_seed42"
-    export_results.publish(config_path, report, archive, defenses=["gro"])
+    report = archive.parent / "SUMMARY.md"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("sys.argv", ["export_results.py", "--config", str(config_path),
+                                  "--archive", str(archive), "--defenses", "gro"])
+        export_results.main()
     partial = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
     assert len(partial["cells"]) == 3
     assert {cell["defense"] for cell in partial["cells"]} == {"gro"}

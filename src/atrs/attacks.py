@@ -1,7 +1,7 @@
 """Paper-specific data-free extraction methods over the same ranked-ID oracle.
 
 All code in this module is independently written from the paper equations.
-The published BECOME source has a beta=1 discrepancy; see docs/03_CONFIGURATION_AUDIT.md.
+The published BECOME source has a beta=1 discrepancy. See docs/05_EXPERIMENT_DESIGN.md.
 """
 from __future__ import annotations
 

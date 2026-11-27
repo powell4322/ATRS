@@ -41,6 +41,15 @@ def _configuration(path: str) -> dict:
         for attack in ("random", "dfme"):
             if config["attacks"][attack].get("scheduler", "constant") not in {"constant", "linear_warmup_decay"}:
                 raise ValueError(f"unsupported scheduler for {attack}")
+    if "teacher_config" in config:
+        source = Path(config["teacher_config"])
+        teacher = json.loads(source.read_text(encoding="utf-8"))
+        teacher_fields = ("dataset", "backbone", "data_path", "expected_data_sha256",
+                          "seed", "model", "training", "gro", "api")
+        if "teacher_config" in teacher or any(teacher[key] != config[key] for key in teacher_fields):
+            raise ValueError(f"teacher settings differ from the source configuration: {source}")
+        config["_teacher_config_sha256"] = _identity(source)
+        config["_teacher_run_root"] = teacher["run_root"]
     config["_config_sha256"] = _identity(Path(path))
     return config
 
@@ -80,14 +89,16 @@ def _save_queries(path: Path, samples) -> str:
 
 
 def _load_teacher(config, split, defense, run_root, device):
-    path = _checkpoint_path(run_root, defense, best=True)
+    teacher_root = Path(config.get("_teacher_run_root", run_root))
+    path = _checkpoint_path(teacher_root, defense, best=True)
     if not path.is_file():
         raise FileNotFoundError(f"train the {defense} teacher first: {path}")
     model = _model(config, split.n_items).to(device)
     state = load_checkpoint(path, model=model, restore_rng=False)
     metadata = state["metadata"]
+    teacher_config_sha256 = config.get("_teacher_config_sha256", config["_config_sha256"])
     if (metadata.get("data_sha256") != split.source_sha256
-            or metadata.get("config_sha256") != config["_config_sha256"]):
+            or metadata.get("config_sha256") != teacher_config_sha256):
         raise ValueError(f"checkpoint dataset or configuration differs: {path}")
     return model, path, state
 
@@ -245,11 +256,11 @@ def _run_attack(config: dict, split, defense: str, attack: str,
     teacher, teacher_checkpoint, teacher_state = _load_teacher(config, split, defense, run_root, device)
     teacher_sha256 = _identity(teacher_checkpoint)
     clean_parent_sha256 = teacher_state["metadata"].get("clean_parent_sha256")
-    if defense != "none" and clean_parent_sha256 != _identity(_checkpoint_path(run_root, "none", best=True)):
-        raise ValueError("defended teacher has a different or unrecorded clean parent")
     teacher.eval()
     reference, reference_checkpoint, _ = _load_teacher(config, split, "none", run_root, device)
     reference_sha256 = _identity(reference_checkpoint)
+    if defense != "none" and clean_parent_sha256 != reference_sha256:
+        raise ValueError("defended teacher has a different or unrecorded clean parent")
     formal = config.get("protocol") == "unified-defense-v1"
     settings = config["attacks"][attack]
     torch.manual_seed(config["seed"] + 2001)
@@ -402,6 +413,8 @@ def main() -> None:
     if args.command == "run-attack" and args.attack is None:
         parser.error("--attack is required")
     config = _configuration(args.config)
+    if args.command == "train-teacher" and "teacher_config" in config:
+        parser.error(f"train teachers with their source configuration: {config['teacher_config']}")
     if config.get("protocol") == "unified-defense-v1" and args.epochs is not None:
         parser.error("formal epoch limits come from the configuration; record changes in a new configuration")
     split = _configured_split(config)

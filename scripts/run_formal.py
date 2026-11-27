@@ -89,11 +89,12 @@ def main() -> None:
             print("clean teacher is a shared training/reference prerequisite; None attack cells are deferred",
                   flush=True)
         for defense in dict.fromkeys(["none", *defenses]):
-            checkpoint = root / "checkpoints" / f"teacher_{defense}.pt"
-            training = command + ["train-teacher", *common, "--defense", defense]
-            if checkpoint.exists():
-                training.append("--resume")
-            run_logged(training, logs / f"console-teacher-{defense}.log")
+            if "teacher_config" not in config:
+                checkpoint = root / "checkpoints" / f"teacher_{defense}.pt"
+                training = command + ["train-teacher", *common, "--defense", defense]
+                if checkpoint.exists():
+                    training.append("--resume")
+                run_logged(training, logs / f"console-teacher-{defense}.log")
             if defense not in defenses:
                 continue
             for attack in attacks:
@@ -103,8 +104,8 @@ def main() -> None:
                     continue
                 run_logged(command + ["run-attack", *common, "--defense", defense, "--attack", attack],
                            logs / f"console-{defense}-{attack}.log")
-        publish(ROOT / filename, ROOT / "docs/08_RESULTS.md",
-                ROOT / "result" / Path(filename).parent.name / Path(filename).stem,
+        archive = ROOT / "result" / Path(filename).parent.name / Path(filename).stem
+        publish(ROOT / filename, archive.parent / "SUMMARY.md", archive,
                 defenses=defenses, attacks=attacks)
 
 

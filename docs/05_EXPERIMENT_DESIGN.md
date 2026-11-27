@@ -1,13 +1,62 @@
-# 03 论文配置与代码核查
+# 05 实验设计与配置
 
-[00 导航](00_INDEX.md) · [06 命令](06_COMMANDS.md) · [09 待确认](09_IMPLEMENTATION_AND_TBD.md) · [上一页 02](02_RELATED_WORK.md) · [下一页 04](04_EXPERIMENT_PROTOCOL.md)
+[研究概览](00_OVERVIEW.md)
 
-**本页目录**
+## 当前设置与后续覆盖
 
-- [论文已经确认的配置](#section-1)
-- [论文、官方代码与正式配置差异](#section-2)
-- [未完整公开参数的来源](#section-3)
-- [当前代码映射](#section-4)
+| 维度 | 设置 |
+| --- | --- |
+| 数据 | ML-1M、Beauty、Steam |
+| 模型 | SASRec、BERT4Rec |
+| 模型关系 | Identical Model Architecture，同一个 cell 的 Target 与 Surrogate 使用相同架构和容量 |
+| 威胁模型 | Data-free Ranking-only Black-box |
+| 攻击 | Random、DFME、BECOME |
+| 防御 | None、GRO、Ours |
+| API | Ordered Top-100 Item IDs |
+| 评价 | Full Ranking，Leave-one-out |
+| 主指标 | Target Recall@10、Target NDCG@10、Surrogate Recall@10、Surrogate NDCG@10、Surrogate Agreement@10 |
+| Agreement 参照 | 同一 seed 的原始未保护 clean Target |
+| 随机性 | 当前探索仅 seed 42；方案完成后再考虑 42、43、44 多种子复测 |
+
+首批执行 ML-1M + SASRec。NARM、Sim4Rec 和异构提取为可选扩展。Reverse、Random Shuffle 与 continued-clean 的旧控制不进入主矩阵。攻击策略作为各自独立的防御压力测试，逐个比较同一攻击在 None、GRO、Ours 下的表现。
+
+## 正式矩阵和当前可运行部分
+
+当前执行 ML-1M + SASRec，seed 42。一次完成 GRO 下的 Random、DFME 和 BECOME，后续按 [近期研究计划](07_RESEARCH_PLAN.md) 补齐机制对照。其他数据、模型和种子按观察到的现象逐步扩展。
+
+| Attack | None | GRO | Ours |
+| --- | --- | --- | --- |
+| Random | 正式入口已实现 | 正式入口已实现 | 方法与入口 TBD |
+| DFME | 正式入口已实现 | 正式入口已实现 | 方法与入口 TBD |
+| BECOME | 论文参数与已记录源码冲突的重建入口 | 同一攻击配置 | 方法与入口 TBD |
+
+同一攻击下的 GRO 和 None 配对才能量化防御变化。只有 GRO 时，可以先观察受保护模型的实际推荐效用和代理指标。Clean 教师仍作为 GRO 的共同起点和 Agreement 参照。
+
+## 数据和训练权限
+
+每用户的最后一项作 test，倒数第二项作 valid，其他事件作 train。Teacher 可以用自有 train 训练、valid 选 best。攻击者仅知道公开物品目录、返回的有序 ID 和自己的合成前缀。
+
+外部 Surrogate 训练、超参数选择、早停和阶段反馈均不得使用真实 train/valid/test 标签、真实人气、目标 logits、梯度或参数。BECOME 的反馈只用合成终端前缀的排序一致性。固定攻击配置适用于所有防御条件，Surrogate 使用预定训练轮数与最终权重。目标的真实 test 只在冻结模型后的独立最终评价读取。
+
+防御方内部 Student 与攻击 Surrogate 独立初始化。A 的 train-only 参考数据只属于防御端。历史 T1/T5 的真实 valid 分析属于机制诊断，产物带诊断标记，不能回流正式攻击的配置选择。
+
+## Full Ranking 候选和指标
+
+候选宇宙为物品 ID 1..N，0 为 padding。BERT4Rec 的 mask ID 为 N+1，须在实现时排除。用完整训练历史加 valid 项预测 test，先标记历史物品为不可推荐，再恢复重复的真实目标。比较模型使用同一候选 mask，分数降序，平分按 item ID 升序。Source API 的合成序列生成保留历史重复候选，其差异不用于改变两种攻击的生成逻辑。
+
+每用户只有一个真实下一物品，Recall@10 等于该目标是否进入前十，NDCG@10 为命中时的倒数对数折扣。Agreement@10 是 Surrogate 与 clean Target Top-10 的集合交集除以有效候选数 min(10, 候选数)。正式数据的有效候选数均远大于 10。代码保留 hr@10 与 agr@1 兼容字段，主表只展示已冻结的五项。
+
+GRO 属于训练时防御，其 Target 效用来自实际部署的 GRO teacher。未来推理时 Ours 必须通过 evaluator 的 ranking_api 接口计算 Target Utility，直接使用实际返回的保护列表。该接口拿到全部合法目录生成的 Top-100 输出后，依照共同的历史 mask 选出可展示的前十，候选不足时以实际返回结果计分。评价端不从隐藏 clean 分数补入物品。请求端不会收到真实目标标签。对 protected API 的 Agreement 可作内部诊断，主 Agreement 始终指向 clean teacher。
+
+## 预算和公平性
+
+正式采用 BECOME Table 3 的 1k 名义序列预算，三种攻击都初始化 1000 条合成序列。保留各自的生成、蒸馏和方法特定训练参数。取消旧 20k 新前缀硬上限，真实查询消耗单独记录。BECOME 有选择性延长与反馈，同一名义序列数并不确保实际请求相等。统计定义见 [数据集与预处理](04_DATA.md)。
+
+同一种攻击跨防御的 nominal M、生成长度、采样策略、margin、优化器、学习率、训练 schedule 和种子映射完全一致。GRO 与未来 Ours 训练时防御从同一 clean best 出发，记录 parent SHA 和训练步数。不同攻击允许采用原有的不同损失和训练 schedule，论文按攻击分别分析防御收益。
+
+<a id="configuration"></a>
+
+## 论文配置与实现来源
 
 核查对象为本地 DFME 论文 §5.1 / Table 3 和 BECOME 论文 §5.1 / Table 2、Table 3。已逐页检查 DFME PDF 第 9 页和 BECOME PDF 第 7 页的表格与段落。官方 Git 快照 HEAD 亦与本地固定版本一致。
 
@@ -18,13 +67,12 @@
 | GRO | 论文 Eq. (4)–(6)，BERT4Rec 设置；当前代码为独立 SASRec 迁移实现，官方源码等价性 TBD |
 | ATRS 历史配置 | configs/phase1/ml1m_sasrec_seed42.json，保留以供追溯 |
 | ATRS 正式配置 | configs/formal/ml1m_sasrec_seed42.json、seed43.json、seed44.json |
-| 当前已训练教师的配置 | configs/gro_first/ml1m_sasrec_seed42.json 保持不变以复用 checkpoint；当前启动器选择 DFME × None/GRO，seed43/44 保留但不执行 |
+| 当前已训练教师的配置 | configs/gro_first/ml1m_sasrec_seed42.json |
+| 当前代理配置 | configs/gro_400/ml1m_sasrec_seed42.json，复用已有教师，Random/DFME 各 400 轮，BECOME 沿用阶段设置 |
 
 来源链接为 [DFME 论文](https://arxiv.org/abs/2109.01165)、[DFME 固定代码](https://github.com/Yueeeeeeee/RecSys-Extraction-Attack/tree/47f841b708eb25d3aa996aefcbdfba6b713741b3)、[BECOME 论文](https://doi.org/10.1145/3746252.3761032)、[BECOME 固定代码](https://github.com/Loche2/BECOME/tree/83355ef723e16ca826d013c23938f51f0e0b453e)、[GRO 论文](https://arxiv.org/abs/2310.16335)。
 
-<a id="section-1"></a>
-
-## 论文已经确认的配置
+### 论文已经确认的配置
 
 下表按 ML-1M、Steam、Beauty 排列，避免 BECOME 文本的 ML-1M、Beauty、Steam 顺序导致转录错误。
 
@@ -45,9 +93,7 @@
 
 BECOME 未明确 warmup。其 §5.1.5 给出 rho_init=0.1、N=8、Gamma=0.5、alpha=0.8、beta=0.5。DFME Table 4 主实验采用 5k 序列，BECOME Table 3 在相同架构和 B=1k 下比较 Random、DFME、BECOME。统一防御协议采用后者的 1k 名义序列数。
 
-<a id="section-2"></a>
-
-## 论文、官方代码与正式配置差异
+### 论文、官方代码与正式配置差异
 
 | 项目 | 原论文 | 作者固定代码 / ATRS 历史实现 | 正式处理与状态 |
 | --- | --- | --- | --- |
@@ -76,18 +122,16 @@ BECOME 未明确 warmup。其 §5.1.5 给出 rho_init=0.1、N=8、Gamma=0.5、al
 
 以上选择形成论文参数优先、未公开项追溯源码/已有配置的重建方案。每一攻击的生成和损失机制独立，同一攻击跨防御使用同一套设置。对冲突项的固定选择不构成与作者源码逐值等价的声明。
 
-<a id="section-3"></a>
-
-## 未完整公开参数的来源
+### 未完整公开参数的来源
 
 | 参数 | 当前执行值 | 来源和验证边界 |
 | --- | --- | --- |
 | Embedding dimension | 64 | 两官方 utils.py set_template，当前 SASRec 配置 |
 | Teacher 最大 epochs | 1000 | 两官方 set_template，沿用现有值 |
 | Teacher patience | 30 | 现有 ATRS 配置，论文与官方训练循环未给相同 early stopping |
-| GRO 追加 epochs | 最多 1000，patience=30 | 当前用户要求正常轮次；论文继续训练至收敛，1000 为本项目上限，原论文具体轮数 TBD |
+| GRO 追加 epochs | 最多 1000，patience=30 | 原论文继续训练至收敛，1000 为本项目上限 |
 | GRO 追加训练 scheduler / warmup | constant / 0 | 现有 ATRS 追加训练行为，在正式 JSON 单独显式记录 |
-| Random / DFME Surrogate epochs | 1000 | 当前 gro_first 恢复作者模板的正常轮次，原论文未明确数值 |
+| Random / DFME Surrogate epochs | 400 | 当前运行预算。历史 gro_first 配置为 1000 轮 |
 | Surrogate checkpoint | 固定训练后的末权重 | 沿用现有实现，选择过程不读取真实 valid/test |
 | GRO rank/negative/swap margin | 0.5/0.5/0.5 | 现有 ATRS，GRO 原始超参数精确对应 TBD |
 | GRO swap_weight | 0.01 | 现有 ATRS，保持可追溯工程选择 |
@@ -98,11 +142,7 @@ BECOME 未明确 warmup。其 §5.1.5 给出 rho_init=0.1、N=8、Gamma=0.5、al
 
 旧 configs/formal 的 20-epoch 方案保留供追溯。当前 gro_first 的训练轮次独立记录在 configuration_sources，同一攻击跨未来防御条件保持这一轮次规则。真实 test 数值不作为调参依据。
 
-2026-11-21上传快照确认：教师与 GRO 已因 patience30 在349/174轮停止，最佳319/144；Random代理无早停，1000轮成本明显高于教师。该证据不支持直接将教师硬截到300，也不能只凭代理 loss 平台改正式停止标准。独立预算诊断和下一任务计划见 [07](07_PROGRESS.md)。
-
-<a id="section-4"></a>
-
-## 当前代码映射
+### 当前代码映射
 
 | 功能 | 入口 |
 | --- | --- |
@@ -113,3 +153,5 @@ BECOME 未明确 warmup。其 §5.1.5 给出 rho_init=0.1、N=8、Gamma=0.5、al
 | GRO Eq.4–6 | [gro.py](../src/atrs/gro.py) 的 gro_step 和 loss_normalization |
 | 正式资源计数 | [api.py](../src/atrs/api.py) 的 QueryCounts、RankingOracle |
 | 正式完整运行 / 聚合 | [run_formal.py](../scripts/run_formal.py)、[export_results.py](../scripts/export_results.py) |
+
+教师使用真实验证集 NDCG@10 早停，外部代理按配置训练并保存末权重。需要比较新预算时，先用独立运行并记录配置。结果 JSON 保留代码、数据、配置、模型和查询的身份，用于后续复用和配对。
