@@ -57,6 +57,24 @@ Random 和 DFME 在第 20、40、60、80、100 轮显示合成验证 R@10 和 ND
 python scripts/plot_training.py runs/gro_100/ml1m_sasrec_seed42/logs/student_gro_random.jsonl
 ```
 
+## tqdm 终端视图
+
+从 GitHub `main` 取 [tqdm_progress.py](../scripts/tqdm_progress.py)，训练仍使用产生 Random 和 DFME 结果的提交 `f435d73`。已恢复教师权重后，在 `tmux` 运行。
+
+```bash
+(
+  set -e -o pipefail
+  cd ~/workspace/ATRS-gro-ml1m-42
+  git fetch origin
+  git show origin/main:scripts/tqdm_progress.py > "$HOME/workspace/ATRS-tqdm-progress.py"
+  git switch --detach f435d73
+  python -m pip install tqdm || true
+  bash scripts/run_gro_100.sh become 2>&1 | python "$HOME/workspace/ATRS-tqdm-progress.py"
+)
+```
+
+进度条使用训练已有的逐轮记录。BECOME 每个阶段单独显示进度，阶段末保留合成 R@10、NDCG@10，终端继续显示最终全物品指标。训练 JSONL 和原始控制台日志走原来的保存路径。
+
 ## 本机检查
 
 在本地项目根目录用 PowerShell 执行。
