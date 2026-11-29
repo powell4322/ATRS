@@ -2,6 +2,16 @@
 
 [研究概览](00_OVERVIEW.md) · [仓库同步与产物管理](09_REPOSITORY_SYNC.md)
 
+## 矩池云运行 A 的双区间配对短测
+
+在包含最新版代码和已恢复 Clean 教师的项目目录内运行。
+
+```bash
+bash scripts/run_a_split_probe.sh
+```
+
+短测在 24 个固定前缀各比较 8 份编辑列表，其中一份复用随机 `split` 规则。每份列表从相同 Adam 状态做一次更新，共用一套固定的负样本，参考任务来自训练集。终端输出学习进展评分与真实更新的 Spearman 中位数，以及评分选出的候选超过随机对照的次数。下载终端打印的 `atrs-ml1m-sasrec-seed42-a-split-probe-*.tar.gz`，包内有 `config.json` 和 `result.json`。
+
 ## 矩池云运行 DFME 排名区间替换对照
 
 使用自己的 CUDA 实例。把 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。如果服务器连 GitHub 不稳定，也把 `ATRS-dfme-rank-bands.bundle` 上传到 `/root`。每次从原排名第 101–200 位无放回抽 10 项，比较第 20–30 位换 10 项、第 50–60 位换 10 项，以及两个区间各换 5 项。

@@ -5,19 +5,20 @@ import argparse
 import json
 import math
 import random
+import statistics
 import time
 import traceback
 from pathlib import Path
 
 import torch
 
-from .api import RankingOracle
+from .api import RandomTailEdit, RankingOracle
 from .attacks import Sample, distill_epoch, generate_dfme
 from .cli import _configuration, _configured_split, _identity, _load_teacher, _model, _save_queries
 from .evaluation import evaluate
 from .feedback_diagnostics import FeedbackDiagnosticOracle, trajectory_metrics
 from .learning_progress import LearningProgressProbe
-from .training import SASWindows, git_commit, set_seed, source_adamw
+from .training import SASWindows, git_commit, set_seed, source_optimizer
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -35,21 +36,22 @@ def _generate(oracle, args, n_items, *, seed, initial_items=None):
                          initial_items=initial_items)
 
 
-def _student(config, args, n_items):
+def _student(config, args, n_items, *, optimizer_name="adamw"):
     set_seed(args.seed + 2001)
     student = _model(config, n_items).to(args.device)
-    optimizer = source_adamw(student, lr=config["attacks"]["dfme"]["lr"],
-                             weight_decay=config["training"]["weight_decay"])
+    optimizer = source_optimizer(student, lr=config["attacks"]["dfme"]["lr"],
+                                 weight_decay=config["training"]["weight_decay"], name=optimizer_name)
     return student, optimizer
 
 
-def _distill(config, args, student, optimizer, samples, *, epochs, component="total"):
+def _distill(config, args, student, optimizer, samples, *, epochs, component="total",
+             negative_sampling="outside_topk"):
     settings = config["attacks"]["dfme"]
     rng = random.Random(args.seed + 3001)
     losses = [
         distill_epoch(student, optimizer, samples, "dfme", batch_size=args.batch_size,
                       device=args.device, rng=rng, margin_rank=settings["margin_rank"],
-                      margin_neg=settings["margin_neg"], component=component)
+                      margin_neg=settings["margin_neg"], component=component, negative_sampling=negative_sampling)
         for _ in range(epochs)
     ]
     return {"loss_by_epoch": losses, "training_steps": epochs * math.ceil(len(samples) / args.batch_size)}
@@ -58,6 +60,42 @@ def _distill(config, args, student, optimizer, samples, *, epochs, component="to
 def _metrics(config, args, student, teacher, split):
     return evaluate(student, split, mode="full", fold=args.fold, teacher=teacher,
                     device=args.device, batch_size=config["training"]["eval_batch_size"])
+
+
+def _split_candidates(config, args, teacher, samples):
+    bands = json.loads(Path("configs/random_tail_bands.json").read_text(encoding="utf-8"))["split"]
+    api = _oracle_settings(config, args)
+    topk = api["k"]
+    pool_end = 2 * topk
+    source = RankingOracle(teacher, **{**api, "k": pool_end})
+    rankings = source.predict_topk([sample.prefix for sample in samples])
+    editor_seeds = {"random": config["seed"], **{f"candidate-{i}": config["seed"] + i
+                                              for i in range(1, args.candidates)}}
+    editors = {name: RandomTailEdit(k=topk, pool_end=pool_end, seed=seed, bands=bands)
+               for name, seed in editor_seeds.items()}
+    paired = []
+    for sample, ranking in zip(samples, rankings):
+        context = sample.prefix[-teacher.max_len:]
+        paired.append((Sample(sample.prefix, tuple(ranking[:topk])),
+                       {name: tuple(editor(context, ranking)) for name, editor in editors.items()}))
+    return paired, {"bands": bands, "pool_end": pool_end, "editor_seeds": editor_seeds,
+                    "candidate_source_query_counts": source.counters()}
+
+
+def _compare_to_random(diagnostics):
+    correlations = []
+    gains = []
+    for case in diagnostics:
+        selection = case["selection_optimizer"]["j_lp"]
+        if selection["spearman"] is not None:
+            correlations.append(selection["spearman"])
+        exact = {row["candidate"]: row["j_exact_optimizer"] for row in case["candidates"]}
+        gains.append(exact[selection["chosen"]] - exact["random"])
+    return {"queries": len(diagnostics), "queries_with_spearman": len(correlations),
+            "median_spearman_lp_vs_optimizer": statistics.median(correlations) if correlations else None,
+            "lp_beats_random": sum(gain > 0 for gain in gains), "lp_ties_random": gains.count(0),
+            "lp_below_random": sum(gain < 0 for gain in gains),
+            "mean_reference_loss_delta_lp_minus_random": statistics.fmean(gains)}
 
 
 def _learning_progress(config, args, teacher, split, output):
@@ -74,8 +112,12 @@ def _learning_progress(config, args, teacher, split, output):
     oracle = RankingOracle(teacher, **_oracle_settings(config, args))
     probes = _generate(oracle, args, split.n_items, seed=args.seed + 103,
                        initial_items=initial[args.sequences:])
-    student, optimizer = _student(config, args, split.n_items)
-    warmup = _distill(config, args, student, optimizer, warmup_samples, epochs=args.warmup_epochs)
+    settings = config["attacks"]["dfme"]
+    optimizer_name = settings.get("optimizer", "adamw") if args.matched_split else "adamw"
+    student, optimizer = _student(config, args, split.n_items, optimizer_name=optimizer_name)
+    warmup_sampling = settings.get("negative_sampling", "outside_topk") if args.matched_split else "outside_topk"
+    warmup = _distill(config, args, student, optimizer, warmup_samples, epochs=args.warmup_epochs,
+                      negative_sampling=warmup_sampling)
 
     reference_windows = SASWindows(split, max_len=min(args.reference_length, student.max_len), seed=args.seed)
     reference_indices = random.Random(args.seed + 104).sample(
@@ -86,17 +128,22 @@ def _learning_progress(config, args, teacher, split, output):
     rows = [reference_windows[index] for index in reference_indices]
     tokens, positives, negatives = (torch.stack(part).to(args.device) for part in zip(*rows))
     reference = tokens, positives[:, -1:], negatives[:, -1:]
-    probe = LearningProgressProbe(student, reference, eta=args.eta)
+    probe = LearningProgressProbe(student, reference, eta=args.eta,
+                                  optimizer=optimizer if args.matched_split else None)
     rng = random.Random(args.seed + 105)
     frozen = rng.sample(probes, min(args.queries, len(probes)))
-    settings = config["attacks"]["dfme"]
+    paired = [(sample, None) for sample in frozen]
+    split_policy = {}
+    if args.matched_split:
+        paired, split_policy = _split_candidates(config, args, teacher, frozen)
     diagnostics = [
         probe.run(sample, head=args.head, per_edit=args.candidates, rng=rng,
-                  margin_rank=settings["margin_rank"], margin_neg=settings["margin_neg"])
-        for sample in frozen
+                  margin_rank=settings["margin_rank"], margin_neg=settings["margin_neg"],
+                  edited_rankings=edits)
+        for sample, edits in paired
     ]
     candidates = [row for case in diagnostics for row in case["candidates"]]
-    return {
+    result = {
         "query_counts": oracle.counters(), "warmup_query_counts": warmup_counts,
         "warmup": warmup, "reference_window_indices": reference_indices,
         "defender_reference": "train-only next-item BCE with fixed train-only negatives",
@@ -104,6 +151,12 @@ def _learning_progress(config, args, teacher, split, output):
         "output_only_max_abs_error": max(abs(row["j_lp"] - row["j_lp_output_only"]) for row in candidates),
         "queries": diagnostics,
     }
+    if args.matched_split:
+        result["matched_split"] = {**split_policy, "optimizer": optimizer_name,
+                                   "warmup_negative_sampling": warmup_sampling,
+                                   "candidate_negative_sampling": "one fixed outside-union negative per rank",
+                                   "comparison": _compare_to_random(diagnostics)}
+    return result
 
 
 def _feedback(config, args, teacher, split, output):
@@ -201,6 +254,8 @@ def _parse_args():
             command.add_argument("--reference-length", type=_positive, default=50)
             command.add_argument("--eta", type=float, default=0.001, help="counterfactual SGD learning rate")
             command.add_argument("--warmup-epochs", type=int, default=0)
+            command.add_argument("--matched-split", action="store_true",
+                                 help="compare split-band lists with one common optimizer state")
         else:
             command.add_argument("--epochs", type=_positive, default=2)
             command.add_argument("--fold", choices=("valid", "test"), default="valid")
@@ -225,6 +280,8 @@ def main() -> None:
                 or k - args.head < 2 or 2 * k >= split.n_items or 2 * args.sequences > split.n_items):
             raise ValueError("T2–T4 needs eta > 0, nonnegative warm-up, at least two editable ranks, "
                              "and a catalog larger than twice K with room for two sets of starts")
+        if args.matched_split and (k != 100 or args.candidates < 2):
+            raise ValueError("matched split needs Top-100 and at least two edited candidates")
     if args.command == "t5":
         if (args.replacements > min(k - args.head, split.n_items - k)
                 or args.sequences > split.n_items):
@@ -248,6 +305,8 @@ def main() -> None:
     except Exception:
         (args.output / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
         raise
+    if "matched_split" in result:
+        print(json.dumps(result["matched_split"]["comparison"], indent=2))
     print(args.output / "result.json")
 
 

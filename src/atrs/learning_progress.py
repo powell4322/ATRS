@@ -5,6 +5,7 @@ import random
 import statistics
 import time
 from collections.abc import Callable
+from copy import deepcopy
 
 import torch
 from torch.nn import functional as F
@@ -58,8 +59,8 @@ def _correlation(a: list[float], b: list[float]) -> float | None:
     return statistics.correlation(a, b)
 
 
-def _selection_statistics(rows: list[dict]) -> dict:
-    exact = [row["j_exact"] for row in rows]
+def _selection_statistics(rows: list[dict], *, exact_key: str = "j_exact") -> dict:
+    exact = [row[exact_key] for row in rows]
     top = max(exact)
     result = {}
     for key in ("j_loss", "j_dev", "j_lp"):
@@ -76,7 +77,7 @@ def _selection_statistics(rows: list[dict]) -> dict:
 
 
 class LearningProgressProbe:
-    def __init__(self, student, reference: tuple[torch.Tensor, ...], *, eta: float):
+    def __init__(self, student, reference: tuple[torch.Tensor, ...], *, eta: float, optimizer=None):
         self.student = student.eval()
         self.params = dict(student.named_parameters())
         self.device = next(student.parameters()).device
@@ -87,6 +88,7 @@ class LearningProgressProbe:
         self.direction = dict(zip(self.params, direction))
         self.flat_direction = _flat(direction)
         self.reference_loss = float(loss.detach())
+        self.optimizer = optimizer
 
     def _scores(self, params, tokens):
         return torch.func.functional_call(self.student, params, (tokens,))[:, -1, :]
@@ -103,9 +105,27 @@ class LearningProgressProbe:
                        for (name, param), value in zip(self.params.items(), gradient)}
             return float(self._reference_loss(updated))
 
+    def _optimizer_reference_loss(self, gradient):
+        updated = {name: torch.nn.Parameter(param.detach().clone()) for name, param in self.params.items()}
+        clones = {id(param): updated[name] for name, param in self.params.items()}
+        groups = [{**group, "params": [clones[id(param)] for param in group["params"]]}
+                  for group in self.optimizer.param_groups]
+        optimizer = type(self.optimizer)(groups)
+        optimizer.load_state_dict(deepcopy(self.optimizer.state_dict()))
+        for param, value in zip(updated.values(), gradient):
+            param.grad = value.detach().clone()
+        torch.nn.utils.clip_grad_norm_(updated.values(), 5)
+        optimizer.step()
+        with torch.no_grad():
+            return float(self._reference_loss(updated))
+
     def run(self, sample: Sample, *, head: int, per_edit: int, rng: random.Random,
-            margin_rank: float, margin_neg: float) -> dict:
-        candidates = ranking_candidates(sample.ranking, self.student.n_items, head, per_edit, rng)
+            margin_rank: float, margin_neg: float,
+            edited_rankings: dict[str, tuple[int, ...]] | None = None) -> dict:
+        if edited_rankings is None:
+            candidates = ranking_candidates(sample.ranking, self.student.n_items, head, per_edit, rng)
+        else:
+            candidates = {"clean": sample.ranking, **edited_rankings}
         union = set().union(*candidates.values())
         pool = sorted(set(range(1, self.student.n_items + 1)) - union)
         negatives = rng.sample(pool, min(len(pool), len(sample.ranking)))
@@ -138,6 +158,13 @@ class LearningProgressProbe:
             post_loss, exact_seconds = _timed(
                 self.device, lambda: self._sgd_reference_loss(gradient),
             )
+            optimizer_metrics = {}
+            if self.optimizer is not None:
+                post_optimizer = self._optimizer_reference_loss(gradient)
+                if name == "clean":
+                    clean_post_optimizer = post_optimizer
+                optimizer_metrics = {"reference_post_optimizer": post_optimizer,
+                                     "j_exact_optimizer": post_optimizer - clean_post_optimizer}
             parameter_gradient = _flat(gradient)
             intra_parameter = _flat(torch.autograd.grad(intra_loss, params, retain_graph=True))
             inter_parameter = parameter_gradient - intra_parameter
@@ -179,10 +206,14 @@ class LearningProgressProbe:
                 "inter_score_delta_l2": float((clean_inter_coeff - inter_coefficients).norm()),
                 "backward_seconds": backward_seconds, "coefficient_seconds": coefficient_seconds,
                 "exact_seconds": exact_seconds,
+                **optimizer_metrics,
             })
-        return {
+        result = {
             "prefix": sample.prefix, "negative_items": negatives,
             "reference_loss": self.reference_loss, "forward_seconds": forward_seconds,
             "jvp_seconds": jvp_seconds, "last_projection_seconds": last_projection_seconds,
             "candidates": observations, "selection": _selection_statistics(observations),
         }
+        if self.optimizer is not None:
+            result["selection_optimizer"] = _selection_statistics(observations[1:], exact_key="j_exact_optimizer")
+        return result

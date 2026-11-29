@@ -1,6 +1,7 @@
 import json
 import math
 import random
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -11,8 +12,9 @@ from atrs.attacks import Sample, generate_dfme, generate_random, pairwise_loss
 from atrs.cli import _save_queries
 from atrs.data import load_split
 from atrs.evaluation import evaluate, synthetic_ranking_at_10
+from atrs.learning_progress import LearningProgressProbe
 from atrs.model import SASRec
-from atrs.training import SASWindows
+from atrs.training import SASWindows, source_optimizer
 
 
 class DeterministicTeacher:
@@ -119,6 +121,31 @@ def test_random_tail_bands_share_replacement_items_and_fill_requested_positions(
             assert len(changed.intersection(range(start, end + 1))) == count
         shared_items.append(sorted(item for item in edited if item > 100))
     assert shared_items[0] == shared_items[1] == shared_items[2]
+
+
+def test_learning_progress_counterfactual_reuses_the_same_adam_state():
+    model = SASRec(16, max_len=4, hidden=8, layers=1, heads=2, dropout=0).eval()
+    optimizer = source_optimizer(model, lr=0.001, weight_decay=0.01, name="adam")
+    tokens = torch.tensor([[0, 1, 2, 3]])
+    model.next_scores(tokens).sum().backward()
+    optimizer.step()
+    reference = tokens, torch.tensor([[4]]), torch.tensor([[5]])
+    probe = LearningProgressProbe(model, reference, eta=0.001, optimizer=optimizer)
+    original = deepcopy(optimizer.state_dict())
+    gradient = torch.autograd.grad(model.next_scores(tokens).square().sum(), tuple(model.parameters()))
+
+    trial, trial_optimizer = deepcopy((model, optimizer))
+    for parameter, grad in zip(trial.parameters(), gradient):
+        parameter.grad = grad.detach().clone()
+    torch.nn.utils.clip_grad_norm_(trial.parameters(), 5)
+    trial_optimizer.step()
+    expected = float(probe._reference_loss(dict(trial.named_parameters())).detach())
+
+    assert probe._optimizer_reference_loss(gradient) == pytest.approx(expected, abs=1e-8)
+    assert probe._optimizer_reference_loss(gradient) == pytest.approx(expected, abs=1e-8)
+    for key, state in optimizer.state_dict()["state"].items():
+        for field, value in state.items():
+            torch.testing.assert_close(value, original["state"][key][field])
 
 
 @pytest.mark.parametrize("generate", [generate_random, generate_dfme])
