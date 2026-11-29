@@ -4,19 +4,19 @@
 
 ## 矩池云运行 DFME 随机尾部编辑对照
 
-使用自己的 CUDA 实例。把 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。如果服务器连 GitHub 不稳定，也把 `ATRS-random-tail-dfme.bundle` 上传到 `/root`。两个文件均可留在本次实例目录。
+使用自己的 CUDA 实例。把 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。如果服务器连 GitHub 不稳定，也把 `ATRS-random-tail90-dfme.bundle` 上传到 `/root`。每次保留原排名前 10 项，把第 11–100 位全部换成从原排名第 101–200 位无放回抽取的 90 项。
 
 ```bash
-tmux new -As atrs-tail
+tmux new -As atrs-tail90
 ```
 
 在 tmux 会话内粘贴初始化命令。
 
 ```bash
 bash -e -o pipefail <<'BASH'
-project=/root/workspace/ATRS-random-tail-dfme
+project=/root/workspace/ATRS-random-tail90-dfme
 branch=codex/random-tail-dfme
-bundle=/root/ATRS-random-tail-dfme.bundle
+bundle=/root/ATRS-random-tail90-dfme.bundle
 mkdir -p /root/workspace
 if [ ! -d "$project/.git" ]; then
   if [ -f "$bundle" ]; then
@@ -42,7 +42,7 @@ BASH
 先跑短测。它生成 8 条长度为 20 的序列，蒸馏 1 轮并检查完整的测试和归档流程。命令完成后终端会打印 `random-tail/dfme complete` 和带 `-smoke` 的结果包路径。
 
 ```bash
-cd /root/workspace/ATRS-random-tail-dfme
+cd /root/workspace/ATRS-random-tail90-dfme
 bash scripts/run_dfme_random_tail.sh smoke
 ```
 
@@ -52,7 +52,7 @@ bash scripts/run_dfme_random_tail.sh smoke
 bash scripts/run_dfme_random_tail.sh formal
 ```
 
-正式结果包是 `/root/workspace/ATRS-random-tail-dfme/atrs-ml1m-sasrec-seed42-dfme-random-tail.tar.gz`。按 `Ctrl+B` 再按 `D` 可在后台保留训练，回来用 `tmux attach -t atrs-tail`。
+正式结果包是 `/root/workspace/ATRS-random-tail90-dfme/atrs-ml1m-sasrec-seed42-dfme-random-tail-90.tar.gz`。按 `Ctrl+B` 再按 `D` 可在后台保留训练，回来用 `tmux attach -t atrs-tail90`。
 
 ## 矩池云一次跑完 GRO
 

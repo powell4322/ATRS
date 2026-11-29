@@ -3,7 +3,7 @@
   "backbone": "sasrec",
   "data_path": "data/ml-1m.txt",
   "expected_data_sha256": "b725f3acb3986fe3130bffd1e77a74d182a1f51799567a236dbd60270f95b0a2",
-  "run_root": "runs/random_tail/ml1m_sasrec_seed42",
+  "run_root": "runs/random_tail_90/ml1m_sasrec_seed42",
   "teacher_config": "configs/gro_first/ml1m_sasrec_seed42.json",
   "seed": 42,
   "model": {
@@ -129,7 +129,7 @@
     "finetune_scheduler": "existing ATRS GRO fine-tuning loop, constant LR and no warmup",
     "gro_finetune_epoch_limit_1000": "project maximum matching the teacher limit; GRO section 5.4 trains further until convergence, no fixed epoch count published",
     "teacher_and_gro_patience_30": "existing ATRS validation NDCG early-stop rule, applied to both teacher and GRO",
-    "run_selection": "random tail edit control for DFME with the same Clean teacher and training configuration as gro_100",
+    "run_selection": "replace all ranks 11-100 for the DFME control with the same Clean teacher and training configuration as gro_100",
     "teacher_epoch_limit_1000": "author utils.py set_template num_epochs=1000",
     "random_and_dfme_epochs": "fixed 100-epoch surrogate budget",
     "surrogate_validation": "DFME-style terminal synthetic NDCG@10 evaluated every 20 epochs; retain the best checkpoint"
@@ -139,9 +139,9 @@
     "patience_checks": null
   },
   "random_tail_edit": {
-    "tail_start": 51,
+    "tail_start": 11,
     "pool_end": 200,
-    "replacements": 10,
+    "replacements": 90,
     "seed": 42
   }
 }

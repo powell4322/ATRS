@@ -71,7 +71,8 @@ def test_uncached_queries_count_each_request_and_unique_prefixes_accumulate():
     assert counts["feedback_prefixes"] == counts["feedback_oracle_requests"] == 1
 
 
-def test_random_tail_oracle_returns_exact_budget_and_caches_edited_rankings():
+@pytest.mark.parametrize(("tail_start", "replacements"), [(51, 10), (11, 90)])
+def test_random_tail_oracle_returns_exact_budget_and_caches_edited_rankings(tail_start, replacements):
     class LargerTeacher(DeterministicTeacher):
         n_items = 250
 
@@ -80,7 +81,7 @@ def test_random_tail_oracle_returns_exact_budget_and_caches_edited_rankings():
             return torch.arange(self.n_items + 1).float().repeat(tokens.size(0), 1)
 
     teacher = LargerTeacher()
-    edit = RandomTailEdit(k=100, tail_start=51, pool_end=200, replacements=10, seed=42)
+    edit = RandomTailEdit(k=100, tail_start=tail_start, pool_end=200, replacements=replacements, seed=42)
     oracle = RankingOracle(teacher, k=100, editor=edit)
     contexts = [(1, 2, 3, 4, 5), (8,), (9, 1, 2, 3, 4, 5)]
     first, second, same_context, cached = oracle.predict_topk([*contexts, contexts[0]])
@@ -94,9 +95,11 @@ def test_random_tail_oracle_returns_exact_budget_and_caches_edited_rankings():
     clean = list(range(250, 150, -1))
     for row in (first, second):
         assert len(row) == len(set(row)) == 100
-        assert row[:50] == clean[:50]
-        assert sum(a != b for a, b in zip(row, clean)) == 10
-        assert set(row).difference(clean) <= set(range(51, 151))
+        assert row[:tail_start - 1] == clean[:tail_start - 1]
+        assert sum(a != b for a, b in zip(row, clean)) == replacements
+        new_items = set(row).difference(clean)
+        assert len(new_items) == replacements
+        assert new_items <= set(range(51, 151))
 
 
 @pytest.mark.parametrize("generate", [generate_random, generate_dfme])
