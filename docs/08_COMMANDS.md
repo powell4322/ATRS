@@ -2,21 +2,21 @@
 
 [研究概览](00_OVERVIEW.md) · [仓库同步与产物管理](09_REPOSITORY_SYNC.md)
 
-## 矩池云运行 DFME 随机尾部编辑对照
+## 矩池云运行 DFME 排名区间替换对照
 
-使用自己的 CUDA 实例。把 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。如果服务器连 GitHub 不稳定，也把 `ATRS-random-tail90-dfme.bundle` 上传到 `/root`。每次保留原排名前 10 项，把第 11–100 位全部换成从原排名第 101–200 位无放回抽取的 90 项。
+使用自己的 CUDA 实例。把 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。如果服务器连 GitHub 不稳定，也把 `ATRS-dfme-rank-bands.bundle` 上传到 `/root`。每次从原排名第 101–200 位无放回抽 10 项，比较第 20–30 位换 10 项、第 50–60 位换 10 项，以及两个区间各换 5 项。
 
 ```bash
-tmux new -As atrs-tail90
+tmux new -As atrs-rank-bands
 ```
 
 在 tmux 会话内粘贴初始化命令。
 
 ```bash
 bash -e -o pipefail <<'BASH'
-project=/root/workspace/ATRS-random-tail90-dfme
+project=/root/workspace/ATRS-dfme-rank-bands
 branch=codex/random-tail-dfme
-bundle=/root/ATRS-random-tail90-dfme.bundle
+bundle=/root/ATRS-dfme-rank-bands.bundle
 mkdir -p /root/workspace
 if [ ! -d "$project/.git" ]; then
   if [ -f "$bundle" ]; then
@@ -39,20 +39,15 @@ python -m pip install --timeout 10 --retries 1 tqdm || true
 BASH
 ```
 
-先跑短测。它生成 8 条长度为 20 的序列，蒸馏 1 轮并检查完整的测试和归档流程。命令完成后终端会打印 `random-tail/dfme complete` 和带 `-smoke` 的结果包路径。
+先跑双区间短测。它生成 8 条长度为 20 的序列，蒸馏 1 轮并检查测试和归档。短测通过后，在同一张 GPU 上依次跑双区间、第 20–30 位和第 50–60 位三组。每组使用 1,000 条长度为 200 的序列和 100 轮蒸馏，每 20 轮显示合成 R@10、NDCG@10 并按最佳 NDCG@10 保存权重。各组的结果目录独立，结果包包括过滤后的接口效用、代理全物品排序和查询账本。
 
 ```bash
-cd /root/workspace/ATRS-random-tail90-dfme
-bash scripts/run_dfme_random_tail.sh smoke
+cd /root/workspace/ATRS-dfme-rank-bands &&
+bash scripts/run_dfme_random_tail.sh smoke split &&
+bash scripts/run_dfme_random_tail.sh formal all
 ```
 
-短测通过后启动正式对照。使用 1,000 条长度为 200 的序列和 100 轮蒸馏，每 20 轮显示合成 R@10、NDCG@10 并按最佳 NDCG@10 保存权重。正式结果同时提供 Clean 和编辑后的 Top-100 接口效用、代理全物品排序及实际查询账本。
-
-```bash
-bash scripts/run_dfme_random_tail.sh formal
-```
-
-正式结果包是 `/root/workspace/ATRS-random-tail90-dfme/atrs-ml1m-sasrec-seed42-dfme-random-tail-90.tar.gz`。按 `Ctrl+B` 再按 `D` 可在后台保留训练，回来用 `tmux attach -t atrs-tail90`。
+正式结果包是 `/root/workspace/ATRS-dfme-rank-bands/atrs-ml1m-sasrec-seed42-dfme-rank-bands.tar.gz`。单独运行某组时，把 `formal all` 换成 `formal split`、`formal early` 或 `formal late`。按 `Ctrl+B` 再按 `D` 可在后台保留训练，回来用 `tmux attach -t atrs-rank-bands`。
 
 ## 矩池云一次跑完 GRO
 

@@ -1,5 +1,7 @@
+import json
 import math
 import random
+from pathlib import Path
 
 import pytest
 import torch
@@ -100,6 +102,23 @@ def test_random_tail_oracle_returns_exact_budget_and_caches_edited_rankings(tail
         new_items = set(row).difference(clean)
         assert len(new_items) == replacements
         assert new_items <= set(range(51, 151))
+
+
+def test_random_tail_bands_share_replacement_items_and_fill_requested_positions():
+    config = Path(__file__).resolve().parents[1] / "configs" / "random_tail_bands.json"
+    policies = json.loads(config.read_text(encoding="utf-8"))
+    ranking = list(range(1, 201))
+    shared_items = []
+    for bands in policies.values():
+        editor = RandomTailEdit(k=100, pool_end=200, seed=42, bands=bands)
+        edited = editor((10, 20), ranking)
+        changed = {rank for rank, item in enumerate(edited, start=1) if item != ranking[rank - 1]}
+        assert len(changed) == 10
+        assert len(edited) == len(set(edited)) == 100
+        for start, end, count in bands:
+            assert len(changed.intersection(range(start, end + 1))) == count
+        shared_items.append(sorted(item for item in edited if item > 100))
+    assert shared_items[0] == shared_items[1] == shared_items[2]
 
 
 @pytest.mark.parametrize("generate", [generate_random, generate_dfme])

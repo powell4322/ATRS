@@ -31,21 +31,45 @@ class BudgetExhausted(RuntimeError):
 class RandomTailEdit:
     """Sample replacement positions and items from one clean ranking."""
 
-    def __init__(self, *, k: int, tail_start: int, pool_end: int, replacements: int, seed: int):
-        if (any(type(number) is not int for number in (tail_start, pool_end, replacements, seed))
-                or not 11 <= tail_start <= k < pool_end
-                or not 1 <= replacements <= min(k - tail_start + 1, pool_end - k)):
-            raise ValueError("the random tail edit must preserve Top-10 and fit its tail and pool")
+    def __init__(self, *, k: int, pool_end: int, seed: int,
+                 tail_start: int | None = None, replacements: int | None = None,
+                 bands: Sequence[Sequence[int]] | None = None):
+        if any(type(number) is not int for number in (k, pool_end, seed)) or not 10 < k < pool_end:
+            raise ValueError("the edit pool must extend beyond the returned ranking")
+        self.__legacy_positions = bands is None
+        if bands is None:
+            bands = ((tail_start, k, replacements),)
+        elif tail_start is not None or replacements is not None:
+            raise ValueError("provide bands or a single tail range")
+
+        position_ranges = []
+        used_positions = set()
+        for band in bands:
+            if len(band) != 3 or any(type(number) is not int for number in band):
+                raise ValueError("each band requires integer start rank, end rank and replacement count")
+            start, end, count = band
+            if not 11 <= start <= end <= k or not 1 <= count <= end - start + 1:
+                raise ValueError("each edit band must fit the ranking and preserve Top-10")
+            positions = range(start - 1, end)
+            if not used_positions.isdisjoint(positions):
+                raise ValueError("the edit bands must be disjoint")
+            used_positions.update(positions)
+            position_ranges.append((positions, count))
+        self.replacements = sum(count for _, count in position_ranges)
+        if not 1 <= self.replacements <= pool_end - k:
+            raise ValueError("the total replacement count must fit the item pool")
         self.k = k
-        self.tail_start = tail_start
         self.pool_end = pool_end
-        self.replacements = replacements
         self.seed = seed
+        self.__position_ranges = tuple(position_ranges)
 
     def __call__(self, context: tuple[int, ...], ranking: list[int]) -> list[int]:
         rng = random.Random(f"{self.seed}:{context}")
+        # Band comparisons share the sampled replacement items for a given context.
+        position_rng = rng if self.__legacy_positions else random.Random(f"{self.seed}:{context}:positions")
         result = ranking[:self.k]
-        positions = rng.sample(range(self.tail_start - 1, self.k), self.replacements)
+        positions = [position for span, count in self.__position_ranges
+                     for position in position_rng.sample(span, count)]
         items = rng.sample(ranking[self.k:self.pool_end], self.replacements)
         for position, item in zip(positions, items):
             result[position] = item
