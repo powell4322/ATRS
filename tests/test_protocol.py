@@ -4,7 +4,7 @@ import random
 import pytest
 import torch
 
-from atrs.api import BudgetExhausted, RankingOracle
+from atrs.api import BudgetExhausted, RandomTailEdit, RankingOracle
 from atrs.attacks import Sample, generate_dfme, generate_random, pairwise_loss
 from atrs.cli import _save_queries
 from atrs.data import load_split
@@ -69,6 +69,34 @@ def test_uncached_queries_count_each_request_and_unique_prefixes_accumulate():
     assert counts["unique_queried_prefixes"] == 3
     assert counts["requested_prefixes"] == counts["oracle_requests"] == 4
     assert counts["feedback_prefixes"] == counts["feedback_oracle_requests"] == 1
+
+
+def test_random_tail_oracle_returns_exact_budget_and_caches_edited_rankings():
+    class LargerTeacher(DeterministicTeacher):
+        n_items = 250
+
+        def next_scores(self, tokens):
+            self.forwards += 1
+            return torch.arange(self.n_items + 1).float().repeat(tokens.size(0), 1)
+
+    teacher = LargerTeacher()
+    edit = RandomTailEdit(k=100, tail_start=51, pool_end=200, replacements=10, seed=42)
+    oracle = RankingOracle(teacher, k=100, editor=edit)
+    contexts = [(1, 2, 3, 4, 5), (8,), (9, 1, 2, 3, 4, 5)]
+    first, second, same_context, cached = oracle.predict_topk([*contexts, contexts[0]])
+    assert same_context == cached == first
+    assert oracle.predict_topk([contexts[1]]) == [second]
+    assert teacher.forwards == 1
+    counts = oracle.counters()
+    assert counts["oracle_requests"] == 3 and counts["cache_hits"] == 2
+    assert counts["unique_model_contexts"] == 2
+
+    clean = list(range(250, 150, -1))
+    for row in (first, second):
+        assert len(row) == len(set(row)) == 100
+        assert row[:50] == clean[:50]
+        assert sum(a != b for a, b in zip(row, clean)) == 10
+        assert set(row).difference(clean) <= set(range(51, 151))
 
 
 @pytest.mark.parametrize("generate", [generate_random, generate_dfme])

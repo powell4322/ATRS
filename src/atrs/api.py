@@ -1,6 +1,7 @@
 """Ranking-only oracle boundary and exact request accounting."""
 from __future__ import annotations
 
+import random
 from dataclasses import asdict, dataclass
 from typing import Sequence
 
@@ -27,13 +28,40 @@ class BudgetExhausted(RuntimeError):
     pass
 
 
+class RandomTailEdit:
+    """Sample replacement positions and items from one clean ranking."""
+
+    def __init__(self, *, k: int, tail_start: int, pool_end: int, replacements: int, seed: int):
+        if (any(type(number) is not int for number in (tail_start, pool_end, replacements, seed))
+                or not 11 <= tail_start <= k < pool_end
+                or not 1 <= replacements <= min(k - tail_start + 1, pool_end - k)):
+            raise ValueError("the random tail edit must preserve Top-10 and fit its tail and pool")
+        self.k = k
+        self.tail_start = tail_start
+        self.pool_end = pool_end
+        self.replacements = replacements
+        self.seed = seed
+
+    def __call__(self, context: tuple[int, ...], ranking: list[int]) -> list[int]:
+        rng = random.Random(f"{self.seed}:{context}")
+        result = ranking[:self.k]
+        positions = rng.sample(range(self.tail_start - 1, self.k), self.replacements)
+        items = rng.sample(ranking[self.k:self.pool_end], self.replacements)
+        for position, item in zip(positions, items):
+            result[position] = item
+        return result
+
+
 class RankingOracle:
     def __init__(self, model, *, k: int = 100, max_requests: int | None = None,
-                 batch_size: int = 128, cache: bool = True, device: str = "cpu"):
+                 batch_size: int = 128, cache: bool = True, device: str = "cpu",
+                 editor: RandomTailEdit | None = None):
         if k < 1 or k > model.n_items:
             raise ValueError("k must be in 1..n_items")
         if batch_size < 1 or (max_requests is not None and max_requests < 0):
             raise ValueError("batch_size must be positive and max_requests nonnegative")
+        if editor is not None and (editor.k != k or editor.pool_end > model.n_items):
+            raise ValueError("the editor must match the API width and fit the item catalog")
         self.__model = model.to(device).eval()
         for parameter in self.__model.parameters():
             parameter.requires_grad_(False)
@@ -42,6 +70,8 @@ class RankingOracle:
         self.batch_size = batch_size
         self.device = device
         self.cache = cache
+        self.__editor = editor
+        self.__rank_pool_size = editor.pool_end if editor is not None else k
         self.__cache: dict[tuple[int, ...], tuple[int, ...]] = {}
         self.__seen: set[tuple[int, ...]] = set()
         self.__contexts: set[tuple[int, ...]] = set()
@@ -68,8 +98,10 @@ class RankingOracle:
                 scores = self.__model.next_scores(inputs)[:, 1:]
                 # No seen-item filtering: matches the DFME/BECOME generator source.
                 # Stable sorting gives a defined item-ID tie break.
-                ranked = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :self.k] + 1
+                ranked = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :self.__rank_pool_size] + 1
                 rows = ranked.tolist()
+                if self.__editor is not None:
+                    rows = [self.__editor(key[-self.__model.max_len:], row) for key, row in zip(part, rows)]
                 if self.cache:
                     fresh.update((key, tuple(row)) for key, row in zip(part, rows))
                 else:

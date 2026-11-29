@@ -19,8 +19,9 @@ CELLS = [(defense, attack)
 
 def cells_for(config: dict, *, defenses=None, attacks=None) -> list[tuple[str, str]]:
     if config.get("protocol") == "unified-defense-v1":
+        default_attacks = ("dfme",) if "random_tail_edit" in config else ("random", "dfme", "become")
         return [(defense, attack) for defense in (defenses or config["runnable_defenses"])
-                for attack in (attacks or ("random", "dfme", "become"))]
+                for attack in (attacks or default_attacks)]
     return CELLS
 
 
@@ -94,6 +95,23 @@ def load_complete_matrix(config: dict, config_hash: str, run_root: Path, *,
                                ("student_full", student_names)):
             for name in names:
                 checked_metric(result, section, name)
+        if defense == "random-tail":
+            clean = result["clean_top100_full"]
+            evaluation_queries = result["target_evaluation_query_counts"]
+            settings = config["attacks"][attack]
+            sequences, length = settings["n_sequences"], settings["sequence_len"]
+            if (result["random_tail_edit"] != config["random_tail_edit"]
+                    or result["teacher_sha256"] != result["agreement_reference_sha256"]
+                    or clean["protocol"] != "full" or clean["fold"] != "test"
+                    or clean["users"] != result["teacher_full"]["users"]
+                    or evaluation_queries["requested_prefixes"] != clean["users"]):
+                raise ValueError(f"{path}: inconsistent random-tail settings or target evaluation")
+            if (counts["generated_sequences"] != sequences
+                    or counts["requested_prefixes"] != sequences * length
+                    or result["retained_training_rows"] != sequences * (length - 1)):
+                raise ValueError(f"{path}: inconsistent DFME generation budget")
+            for name in ("recall@10", "ndcg@10"):
+                checked_metric(result, "clean_top100_full", name)
         rows.append((path, result))
     if len(commits) != 1:
         raise ValueError(f"matrix spans multiple Git commits: {sorted(commits)}")
@@ -150,6 +168,16 @@ def write_formal_report(report: Path, archive_root: Path) -> None:
         metrics = " | ".join(f"{value:.6f}" for value in numbers)
         link = Path(os.path.relpath(path, report.parent)).as_posix()
         lines.append(f"| {result['seed']} | {result['attack']} | {result['defense']} | {metrics} | [JSON]({link}) |")
+    edited = [result for _, result in rows if result["defense"] == "random-tail"]
+    if edited:
+        lines.extend(["", "## Top-100 接口效用对照", "",
+                      "两组均对返回的 Top-100 应用测试历史过滤，再按前 10 个可展示物品计分。", "",
+                      "| Seed | Clean API R@10 | 编辑 API R@10 | Clean API NDCG@10 | 编辑 API NDCG@10 |",
+                      "| --- | ---: | ---: | ---: | ---: |"])
+        for result in edited:
+            clean, target = result["clean_top100_full"], result["teacher_full"]
+            values = (clean["recall@10"], target["recall@10"], clean["ndcg@10"], target["ndcg@10"])
+            lines.append(f"| {result['seed']} | " + " | ".join(f"{value:.6f}" for value in values) + " |")
     lines.extend(["", "## 同一攻击下的防御效应", "",
                   "差值使用同一 seed、同一攻击的两个防御条件。", "",
                   "| Seed | Attack | 比较 | Δ Target Recall@10 | Δ Target NDCG@10 | Δ Surrogate Recall@10 | Δ Surrogate NDCG@10 | Δ Agreement@10 |",

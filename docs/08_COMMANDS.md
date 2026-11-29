@@ -2,6 +2,58 @@
 
 [研究概览](00_OVERVIEW.md) · [仓库同步与产物管理](09_REPOSITORY_SYNC.md)
 
+## 矩池云运行 DFME 随机尾部编辑对照
+
+使用自己的 CUDA 实例。把 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。如果服务器连 GitHub 不稳定，也把 `ATRS-random-tail-dfme.bundle` 上传到 `/root`。两个文件均可留在本次实例目录。
+
+```bash
+tmux new -As atrs-tail
+```
+
+在 tmux 会话内粘贴初始化命令。
+
+```bash
+bash -e -o pipefail <<'BASH'
+project=/root/workspace/ATRS-random-tail-dfme
+branch=codex/random-tail-dfme
+bundle=/root/ATRS-random-tail-dfme.bundle
+mkdir -p /root/workspace
+if [ ! -d "$project/.git" ]; then
+  if [ -f "$bundle" ]; then
+    git clone --branch "$branch" "$bundle" "$project"
+  else
+    git -c http.version=HTTP/1.1 clone --branch "$branch" \
+      https://github.com/powell4322/ATRS.git "$project"
+  fi
+fi
+cd "$project"
+git log -1 --oneline
+
+zip=/root/ATRS-ML1M-SASRec-seed42-teachers.zip
+weight=runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt
+printf '%s  %s\n' 12b8258bd3f5a60cf5e52ea6019de520c8a3cc31b038ebca24ac6ae532661304 "$zip" | sha256sum -c -
+unzip -n "$zip" "$weight"
+printf '%s  %s\n' 4d61eaee20323dd29881eaf8d7e4660c62be2aa4a58e9b74d28c23b73ac07ece "$weight" | sha256sum -c -
+python -c 'import torch; assert torch.cuda.is_available(), "CUDA unavailable"; print(torch.cuda.get_device_name(0))'
+python -m pip install --timeout 10 --retries 1 tqdm || true
+BASH
+```
+
+先跑短测。它生成 8 条长度为 20 的序列，蒸馏 1 轮并检查完整的测试和归档流程。命令完成后终端会打印 `random-tail/dfme complete` 和带 `-smoke` 的结果包路径。
+
+```bash
+cd /root/workspace/ATRS-random-tail-dfme
+bash scripts/run_dfme_random_tail.sh smoke
+```
+
+短测通过后启动正式对照。使用 1,000 条长度为 200 的序列和 100 轮蒸馏，每 20 轮显示合成 R@10、NDCG@10 并按最佳 NDCG@10 保存权重。正式结果同时提供 Clean 和编辑后的 Top-100 接口效用、代理全物品排序及实际查询账本。
+
+```bash
+bash scripts/run_dfme_random_tail.sh formal
+```
+
+正式结果包是 `/root/workspace/ATRS-random-tail-dfme/atrs-ml1m-sasrec-seed42-dfme-random-tail.tar.gz`。按 `Ctrl+B` 再按 `D` 可在后台保留训练，回来用 `tmux attach -t atrs-tail`。
+
 ## 矩池云一次跑完 GRO
 
 在自己租用的 CUDA 实例上先开一个 `tmux` 会话。

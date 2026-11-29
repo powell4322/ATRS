@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from .api import RankingOracle
+from .api import RandomTailEdit, RankingOracle
 from .attacks import distill_epoch, generate_become, generate_dfme, generate_random
 from .data import load_split
 from .evaluation import evaluate, synthetic_ranking_at_10
@@ -49,6 +49,10 @@ def _configuration(path: str) -> dict:
             raise ValueError("surrogate validation interval must be a positive integer")
         if patience is not None and (type(patience) is not int or patience < 1):
             raise ValueError("surrogate patience_checks must be a positive integer or null")
+    if "random_tail_edit" in config:
+        if config.get("protocol") != "unified-defense-v1" or "teacher_config" not in config:
+            raise ValueError("random-tail requires the formal protocol and an existing Clean teacher")
+        RandomTailEdit(k=config["api"]["topk"], **config["random_tail_edit"])
     if "teacher_config" in config:
         source = Path(config["teacher_config"])
         teacher = json.loads(source.read_text(encoding="utf-8"))
@@ -261,12 +265,20 @@ def _fit_teacher(config: dict, split, defense: str, run_root: Path,
 def _run_attack(config: dict, split, defense: str, attack: str,
                 run_root: Path, device: str) -> None:
     set_seed(config["seed"])
-    teacher, teacher_checkpoint, teacher_state = _load_teacher(config, split, defense, run_root, device)
+    edited = defense == "random-tail"
+    if edited and (attack != "dfme" or "random_tail_edit" not in config):
+        raise ValueError("random-tail requires the DFME attack and a random_tail_edit configuration")
+    teacher, teacher_checkpoint, teacher_state = _load_teacher(
+        config, split, "none" if edited else defense, run_root, device)
     teacher_sha256 = _identity(teacher_checkpoint)
     clean_parent_sha256 = teacher_state["metadata"].get("clean_parent_sha256")
     teacher.eval()
-    reference, reference_checkpoint, _ = _load_teacher(config, split, "none", run_root, device)
-    reference_sha256 = _identity(reference_checkpoint)
+    if edited:
+        reference, reference_sha256 = teacher, teacher_sha256
+        clean_parent_sha256 = teacher_sha256
+    else:
+        reference, reference_checkpoint, _ = _load_teacher(config, split, "none", run_root, device)
+        reference_sha256 = _identity(reference_checkpoint)
     if defense != "none" and clean_parent_sha256 != reference_sha256:
         raise ValueError("defended teacher has a different or unrecorded clean parent")
     formal = config.get("protocol") == "unified-defense-v1"
@@ -293,9 +305,11 @@ def _run_attack(config: dict, split, defense: str, attack: str,
 
     handle = optimizer.register_step_post_hook(count_step)
     api = config["api"]
+    editor = RandomTailEdit(k=api["topk"], **config["random_tail_edit"]) if edited else None
     oracle = RankingOracle(teacher, k=api["topk"],
                            max_requests=api["max_requests"],
-                           batch_size=api["batch_size"], cache=api.get("cache", True), device=device)
+                           batch_size=api["batch_size"], cache=api.get("cache", True), device=device,
+                           editor=editor)
     rng = random.Random(config["seed"] + 3001)
     start = time.perf_counter()
     progress_log = run_root / "logs" / f"student_{defense}_{attack}.jsonl"
@@ -412,10 +426,22 @@ def _run_attack(config: dict, split, defense: str, attack: str,
         save_checkpoint(out, model=student, optimizer=optimizer, epoch=len(losses),
                         metadata={**checkpoint_identity, "query_dataset_sha256": query_sha256,
                                   "oracle_counts": oracle.counters()})
-    teacher_metrics = evaluate(teacher, split, mode="full", teacher=None,
-                               device=device, batch_size=config["training"]["eval_batch_size"])
+    eval_batch_size = config["training"]["eval_batch_size"]
+    target_api = RankingOracle(teacher, k=api["topk"], batch_size=api["batch_size"], device=device,
+                               editor=editor) if edited else None
+    teacher_metrics = evaluate(teacher, split, mode="full", device=device,
+                               batch_size=eval_batch_size, ranking_api=target_api)
+    edit_evaluation = {}
+    if target_api is not None:
+        clean_api = RankingOracle(teacher, k=api["topk"], batch_size=api["batch_size"], device=device)
+        edit_evaluation = {
+            "random_tail_edit": config["random_tail_edit"],
+            "clean_top100_full": evaluate(teacher, split, mode="full", device=device,
+                                          batch_size=eval_batch_size, ranking_api=clean_api),
+            "target_evaluation_query_counts": target_api.counters(),
+        }
     student_metrics = evaluate(student, split, mode="full", teacher=reference if formal else teacher,
-                               device=device, batch_size=config["training"]["eval_batch_size"])
+                               device=device, batch_size=eval_batch_size)
     sampled_metrics = None
     if not formal:
         sampled_metrics = evaluate(student, split, mode="sampled", teacher=teacher,
@@ -445,7 +471,7 @@ def _run_attack(config: dict, split, defense: str, attack: str,
               "training_steps": training_steps, "retained_training_rows": len(samples),
               "distillation_loss_by_epoch": losses,
               "last_distillation_loss": losses[-1] if losses else None,
-              "seconds": time.perf_counter() - start}
+              "seconds": time.perf_counter() - start, **edit_evaluation}
     if validation_summary is not None:
         result["synthetic_validation"] = validation_summary
     path = run_root / "results" / f"{defense}_{attack}.json"
@@ -463,7 +489,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["preprocess", "train-teacher", "run-attack"])
     parser.add_argument("--config", default="configs/gro_first/ml1m_sasrec_seed42.json")
-    parser.add_argument("--defense", choices=["none", "gro", "continued-clean"])
+    parser.add_argument("--defense", choices=["none", "gro", "continued-clean", "random-tail"])
     parser.add_argument("--attack", choices=["random", "dfme", "become"])
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--epochs", type=int)
@@ -482,6 +508,9 @@ def main() -> None:
     if args.command == "run-attack" and args.attack is None:
         parser.error("--attack is required")
     config = _configuration(args.config)
+    if args.defense == "random-tail" and (args.command != "run-attack" or args.attack != "dfme"
+                                          or "random_tail_edit" not in config):
+        parser.error("random-tail requires run-attack, DFME and a random_tail_edit configuration")
     if args.command == "train-teacher" and "teacher_config" in config:
         parser.error(f"train teachers with their source configuration: {config['teacher_config']}")
     if config.get("protocol") == "unified-defense-v1" and args.epochs is not None:

@@ -60,7 +60,7 @@ def main() -> None:
                         default=["configs/gro_first/ml1m_sasrec_seed42.json"],
                         help="configuration files; defaults to seed 42 only")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--defenses", nargs="+", choices=["none", "gro"], default=["none", "gro"],
+    parser.add_argument("--defenses", nargs="+", choices=["none", "gro", "random-tail"], default=["none", "gro"],
                         help="defenses to run; defaults to the None/GRO comparison")
     parser.add_argument("--attacks", nargs="+", choices=["random", "dfme", "become"],
                         default=["dfme"], help="attacks to run; defaults to DFME only")
@@ -73,6 +73,8 @@ def main() -> None:
         config = _configuration(filename)
         if config.get("protocol") != "unified-defense-v1":
             raise ValueError("run_formal uses configs with the unified-defense-v1 protocol")
+        if "random-tail" in args.defenses and (set(args.attacks) != {"dfme"} or "random_tail_edit" not in config):
+            parser.error("random-tail requires DFME and a random_tail_edit configuration")
         root = Path(config["run_root"])
         logs = root / "logs"
         logs.mkdir(parents=True, exist_ok=True)
