@@ -1,0 +1,8 @@
+{
+  "candidates": 8,
+  "warmup_sequences": 24,
+  "warmup_length": 24,
+  "warmup_epochs": 2,
+  "reference_rows": 16,
+  "reference_length": 50
+}

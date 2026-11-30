@@ -10,7 +10,31 @@ from copy import deepcopy
 import torch
 from torch.nn import functional as F
 
+from .api import RandomTailEdit
 from .attacks import Sample, pairwise_margins
+from .training import SASWindows
+
+
+def rank_editors(k: int, edit: dict, count: int) -> dict[str, RandomTailEdit]:
+    names = ["random", *(f"candidate-{i}" for i in range(1, count))]
+    return {name: RandomTailEdit(k=k, **{**edit, "seed": edit["seed"] + i})
+            for i, name in enumerate(names)}
+
+
+def reference_batch(split, *, length: int, rows: int, seed: int, device: str):
+    windows = SASWindows(split, max_len=length, seed=seed)
+    indices = random.Random(seed + 104).sample(range(len(windows)), min(len(windows), rows))
+    if not indices:
+        raise ValueError("learning progress needs at least one train-only reference window")
+    batches = zip(*(windows[index] for index in indices))
+    tokens, positives, negatives = (torch.stack(batch).to(device) for batch in batches)
+    return (tokens, positives[:, -1:], negatives[:, -1:]), indices
+
+
+def reference_loss(scores, positives, negatives):
+    positive = scores.gather(1, positives)
+    negative = scores.gather(1, negatives)
+    return (F.softplus(-positive).mean() + F.softplus(negative).mean()) / 2
 
 
 def ranking_candidates(ranking: tuple[int, ...], n_items: int, head: int,
@@ -91,13 +115,11 @@ class LearningProgressProbe:
         self.optimizer = optimizer
 
     def _scores(self, params, tokens):
-        return torch.func.functional_call(self.student, params, (tokens,))[:, -1, :]
+        return torch.func.functional_call(self.student, params, (tokens,), {"last_only": True})
 
     def _reference_loss(self, params):
         scores = self._scores(params, self.reference_tokens)
-        positive = scores.gather(1, self.reference_positives)
-        negative = scores.gather(1, self.reference_negatives)
-        return (F.softplus(-positive).mean() + F.softplus(negative).mean()) / 2
+        return reference_loss(scores, self.reference_positives, self.reference_negatives)
 
     def _sgd_reference_loss(self, gradient):
         with torch.no_grad():

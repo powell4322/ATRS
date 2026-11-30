@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import asdict, dataclass
-from typing import Sequence
+from typing import Protocol, Sequence
 
 import torch
 
@@ -26,6 +26,13 @@ class QueryCounts:
 
 class BudgetExhausted(RuntimeError):
     pass
+
+
+class RankingEditor(Protocol):
+    k: int
+    pool_end: int
+
+    def edit_batch(self, contexts: list[tuple[int, ...]], rankings: list[list[int]]) -> list[list[int]]: ...
 
 
 class RandomTailEdit:
@@ -75,11 +82,14 @@ class RandomTailEdit:
             result[position] = item
         return result
 
+    def edit_batch(self, contexts: list[tuple[int, ...]], rankings: list[list[int]]) -> list[list[int]]:
+        return [self(context, ranking) for context, ranking in zip(contexts, rankings)]
+
 
 class RankingOracle:
     def __init__(self, model, *, k: int = 100, max_requests: int | None = None,
                  batch_size: int = 128, cache: bool = True, device: str = "cpu",
-                 editor: RandomTailEdit | None = None):
+                 editor: RankingEditor | None = None):
         if k < 1 or k > model.n_items:
             raise ValueError("k must be in 1..n_items")
         if batch_size < 1 or (max_requests is not None and max_requests < 0):
@@ -125,7 +135,7 @@ class RankingOracle:
                 ranked = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :self.__rank_pool_size] + 1
                 rows = ranked.tolist()
                 if self.__editor is not None:
-                    rows = [self.__editor(key[-self.__model.max_len:], row) for key, row in zip(part, rows)]
+                    rows = self.__editor.edit_batch([key[-self.__model.max_len:] for key in part], rows)
                 if self.cache:
                     fresh.update((key, tuple(row)) for key, row in zip(part, rows))
                 else:

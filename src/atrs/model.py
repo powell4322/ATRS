@@ -100,11 +100,14 @@ class SASRec(nn.Module):
             x = block(x, valid)
         return x
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        return self.encode(tokens) @ self.item.weight.T
+    def forward(self, tokens: torch.Tensor, *, last_only: bool = False) -> torch.Tensor:
+        states = self.encode(tokens)
+        if last_only:
+            states = states[:, -1, :]
+        return states @ self.item.weight.T
 
     def next_scores(self, tokens: torch.Tensor) -> torch.Tensor:
-        return self.encode(tokens)[:, -1, :] @ self.item.weight.T
+        return self(tokens, last_only=True)
 
     def bce_loss(self, tokens: torch.Tensor, positives: torch.Tensor,
                  negatives: torch.Tensor) -> torch.Tensor:

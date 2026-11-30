@@ -12,13 +12,13 @@ from pathlib import Path
 
 import torch
 
-from .api import RandomTailEdit, RankingOracle
+from .api import RankingOracle
 from .attacks import Sample, distill_epoch, generate_dfme
 from .cli import _configuration, _configured_split, _identity, _load_teacher, _model, _save_queries
 from .evaluation import evaluate
 from .feedback_diagnostics import FeedbackDiagnosticOracle, trajectory_metrics
-from .learning_progress import LearningProgressProbe
-from .training import SASWindows, git_commit, set_seed, source_optimizer
+from .learning_progress import LearningProgressProbe, rank_editors, reference_batch
+from .training import git_commit, set_seed, source_optimizer
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -69,16 +69,13 @@ def _split_candidates(config, args, teacher, samples):
     pool_end = 2 * topk
     source = RankingOracle(teacher, **{**api, "k": pool_end})
     rankings = source.predict_topk([sample.prefix for sample in samples])
-    editor_seeds = {"random": config["seed"], **{f"candidate-{i}": config["seed"] + i
-                                              for i in range(1, args.candidates)}}
-    editors = {name: RandomTailEdit(k=topk, pool_end=pool_end, seed=seed, bands=bands)
-               for name, seed in editor_seeds.items()}
+    editors = rank_editors(topk, {"pool_end": pool_end, "seed": config["seed"], "bands": bands}, args.candidates)
     paired = []
     for sample, ranking in zip(samples, rankings):
         context = sample.prefix[-teacher.max_len:]
         paired.append((Sample(sample.prefix, tuple(ranking[:topk])),
                        {name: tuple(editor(context, ranking)) for name, editor in editors.items()}))
-    return paired, {"bands": bands, "pool_end": pool_end, "editor_seeds": editor_seeds,
+    return paired, {"bands": bands, "pool_end": pool_end, "editor_seeds": {name: editor.seed for name, editor in editors.items()},
                     "candidate_source_query_counts": source.counters()}
 
 
@@ -119,15 +116,8 @@ def _learning_progress(config, args, teacher, split, output):
     warmup = _distill(config, args, student, optimizer, warmup_samples, epochs=args.warmup_epochs,
                       negative_sampling=warmup_sampling)
 
-    reference_windows = SASWindows(split, max_len=min(args.reference_length, student.max_len), seed=args.seed)
-    reference_indices = random.Random(args.seed + 104).sample(
-        range(len(reference_windows)), min(len(reference_windows), args.reference_rows),
-    )
-    if not reference_indices:
-        raise ValueError("T2–T4 needs at least one train-only reference window")
-    rows = [reference_windows[index] for index in reference_indices]
-    tokens, positives, negatives = (torch.stack(part).to(args.device) for part in zip(*rows))
-    reference = tokens, positives[:, -1:], negatives[:, -1:]
+    reference, reference_indices = reference_batch(split, length=min(args.reference_length, student.max_len),
+                                                   rows=args.reference_rows, seed=args.seed, device=args.device)
     probe = LearningProgressProbe(student, reference, eta=args.eta,
                                   optimizer=optimizer if args.matched_split else None)
     rng = random.Random(args.seed + 105)

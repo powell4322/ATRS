@@ -2,15 +2,36 @@
 
 [研究概览](00_OVERVIEW.md) · [仓库同步与产物管理](09_REPOSITORY_SYNC.md)
 
-## 矩池云运行 A 的双区间配对短测
+短测在本地完成。矩池云实例使用正式配置。
 
-在包含最新版代码和已恢复 Clean 教师的项目目录内运行。
+<a id="formal-a-dfme"></a>
+
+## 矩池云正式运行 A × DFME
+
+新实例使用带 PyTorch 的 CUDA 镜像。将 `ATRS-a-dfme-formal.bundle` 和 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。进入 `tmux new -As atrs-a-dfme`，在会话里粘贴下面整段。
 
 ```bash
-bash scripts/run_a_split_probe.sh
+(
+  set -e -o pipefail
+  project=/root/workspace/ATRS-a-dfme-formal
+  mkdir -p /root/workspace
+  if [ ! -d "$project/.git" ]; then
+    git clone --branch codex/random-tail-dfme /root/ATRS-a-dfme-formal.bundle "$project"
+  fi
+
+  cd "$project"
+  git log -1 --oneline
+  weight=runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt
+  unzip -n /root/ATRS-ML1M-SASRec-seed42-teachers.zip "$weight"
+  printf '%s  %s\n' 4d61eaee20323dd29881eaf8d7e4660c62be2aa4a58e9b74d28c23b73ac07ece "$weight" | sha256sum -c -
+  python -c 'import torch; assert torch.cuda.is_available(), "CUDA unavailable"; print(torch.cuda.get_device_name(0))'
+  bash scripts/run_a_dfme.sh formal
+)
 ```
 
-短测在 24 个固定前缀各比较 8 份编辑列表，其中一份复用随机 `split` 规则。每份列表从相同 Adam 状态做一次更新，共用一套固定的负样本，参考任务来自训练集。终端输出学习进展评分与真实更新的 Spearman 中位数，以及评分选出的候选超过随机对照的次数。下载终端打印的 `atrs-ml1m-sasrec-seed42-a-split-probe-*.tar.gz`，包内有 `config.json` 和 `result.json`。
+正式阶段先预热防御方内部代理，再冻结它为每个查询的 8 份 `split` 候选打分。DFME 生成 1,000 条长度为 200 的序列并蒸馏 100 轮，每 20 轮按合成 NDCG@10 保留最佳权重。日志会显示序列生成进度，归档记录防御方的预热查询、选表耗时、恢复历史过滤后的接口效用和最终代理指标。
+
+结束后下载 `/root/workspace/ATRS-a-dfme-formal/atrs-ml1m-sasrec-seed42-a-dfme-100.tar.gz`。本地诊断入口为 `bash scripts/run_a_split_probe.sh`。[CPU 诊断结果](06_RESULTS.md#a-split-probe)
 
 ## 矩池云运行 DFME 排名区间替换对照
 
@@ -49,11 +70,10 @@ python -m pip install --timeout 10 --retries 1 tqdm || true
 BASH
 ```
 
-先跑双区间短测。它生成 8 条长度为 20 的序列，蒸馏 1 轮并检查测试和归档。短测通过后，在同一张 GPU 上依次跑双区间、第 20–30 位和第 50–60 位三组。每组使用 1,000 条长度为 200 的序列和 100 轮蒸馏，每 20 轮显示合成 R@10、NDCG@10 并按最佳 NDCG@10 保存权重。各组的结果目录独立，结果包包括过滤后的接口效用、代理全物品排序和查询账本。
+在同一张 GPU 上依次跑双区间、第 20–30 位和第 50–60 位三组。每组使用 1,000 条长度为 200 的序列和 100 轮蒸馏，每 20 轮显示合成 R@10、NDCG@10 并按最佳 NDCG@10 保存权重。各组的结果目录独立，结果包包括过滤后的接口效用、代理全物品排序和查询账本。
 
 ```bash
 cd /root/workspace/ATRS-dfme-rank-bands &&
-bash scripts/run_dfme_random_tail.sh smoke split &&
 bash scripts/run_dfme_random_tail.sh formal all
 ```
 

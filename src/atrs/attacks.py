@@ -124,7 +124,8 @@ def _sample_uniform(rankings: list[list[int]], rng: random.Random) -> list[int]:
 def generate_dfme(oracle: RankingOracle, *, n_sequences: int, sequence_len: int,
                   n_items: int, rng: random.Random, batch_size: int = 32,
                   initial_items: list[int] | None = None,
-                  terminal_samples: list[Sample] | None = None) -> list[Sample]:
+                  terminal_samples: list[Sample] | None = None,
+                  progress: Callable[[int, int], None] | None = None) -> list[Sample]:
     """DFME autoregressive generation and source-style T-1 prefix training."""
     if sequence_len < 2:
         raise ValueError("DFME requires sequence_len >= 2")
@@ -151,6 +152,8 @@ def generate_dfme(oracle: RankingOracle, *, n_sequences: int, sequence_len: int,
             if step + 1 < sequence_len:
                 for seq, item in zip(sequences, _sample_uniform(rankings, rng)):
                     seq.append(item)
+        if progress is not None:
+            progress(start + count, n_sequences)
     return samples
 
 

@@ -95,7 +95,7 @@ def load_complete_matrix(config: dict, config_hash: str, run_root: Path, *,
                                ("student_full", student_names)):
             for name in names:
                 checked_metric(result, section, name)
-        if defense == "random-tail":
+        if defense in {"random-tail", "a"}:
             clean = result["clean_top100_full"]
             evaluation_queries = result["target_evaluation_query_counts"]
             settings = config["attacks"][attack]
@@ -105,13 +105,26 @@ def load_complete_matrix(config: dict, config_hash: str, run_root: Path, *,
                     or clean["protocol"] != "full" or clean["fold"] != "test"
                     or clean["users"] != result["teacher_full"]["users"]
                     or evaluation_queries["requested_prefixes"] != clean["users"]):
-                raise ValueError(f"{path}: inconsistent random-tail settings or target evaluation")
+                raise ValueError(f"{path}: inconsistent ranking edit settings or target evaluation")
             if (counts["generated_sequences"] != sequences
                     or counts["requested_prefixes"] != sequences * length
                     or result["retained_training_rows"] != sequences * (length - 1)):
                 raise ValueError(f"{path}: inconsistent DFME generation budget")
             for name in ("recall@10", "ndcg@10"):
                 checked_metric(result, "clean_top100_full", name)
+        if defense == "a":
+            details = result["learning_progress"]
+            policy = config["learning_progress"]
+            warmup = details["warmup_query_counts"]
+            if (details["settings"] != policy or len(details["warmup_losses"]) != policy["warmup_epochs"]
+                    or warmup["generated_sequences"] != policy["warmup_sequences"]
+                    or warmup["requested_prefixes"] != policy["warmup_sequences"] * policy["warmup_length"]):
+                raise ValueError(f"{path}: inconsistent Scheme A warm-up")
+            for phase, expected in (("generation", requests), ("target_evaluation", evaluation_queries["oracle_requests"])):
+                selected = details[phase]["candidate_counts"]
+                if (len(selected) != policy["candidates"] or any(type(n) is not int or n < 0 for n in selected)
+                        or sum(selected) != expected):
+                    raise ValueError(f"{path}: inconsistent Scheme A candidate counts in {phase}")
         rows.append((path, result))
     if len(commits) != 1:
         raise ValueError(f"matrix spans multiple Git commits: {sorted(commits)}")
@@ -168,7 +181,7 @@ def write_formal_report(report: Path, archive_root: Path) -> None:
         metrics = " | ".join(f"{value:.6f}" for value in numbers)
         link = Path(os.path.relpath(path, report.parent)).as_posix()
         lines.append(f"| {result['seed']} | {result['attack']} | {result['defense']} | {metrics} | [JSON]({link}) |")
-    edited = [result for _, result in rows if result["defense"] == "random-tail"]
+    edited = [result for _, result in rows if result["defense"] in {"random-tail", "a"}]
     if edited:
         lines.extend(["", "## Top-100 接口效用对照", "",
                       "两组均对返回的 Top-100 应用测试历史过滤，再按前 10 个可展示物品计分。", "",

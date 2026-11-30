@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
+from .a_defense import prepare_editor
 from .api import RandomTailEdit, RankingOracle
 from .attacks import distill_epoch, generate_become, generate_dfme, generate_random
 from .data import load_split
@@ -53,6 +54,13 @@ def _configuration(path: str) -> dict:
         if config.get("protocol") != "unified-defense-v1" or "teacher_config" not in config:
             raise ValueError("random-tail requires the formal protocol and an existing Clean teacher")
         RandomTailEdit(k=config["api"]["topk"], **config["random_tail_edit"])
+    if "learning_progress" in config:
+        policy = config["learning_progress"]
+        minimum = {"candidates": 2, "warmup_sequences": 1, "warmup_length": 2, "warmup_epochs": 1,
+                   "reference_rows": 1, "reference_length": 2}
+        if ("random_tail_edit" not in config or "bands" not in config["random_tail_edit"]
+                or any(type(policy.get(key)) is not int or policy[key] < value for key, value in minimum.items())):
+            raise ValueError("Scheme A requires valid learning_progress settings and rank-band edits")
     if "teacher_config" in config:
         source = Path(config["teacher_config"])
         teacher = json.loads(source.read_text(encoding="utf-8"))
@@ -265,9 +273,12 @@ def _fit_teacher(config: dict, split, defense: str, run_root: Path,
 def _run_attack(config: dict, split, defense: str, attack: str,
                 run_root: Path, device: str) -> None:
     set_seed(config["seed"])
-    edited = defense == "random-tail"
+    learned_edit = defense == "a"
+    edited = defense in {"random-tail", "a"}
     if edited and (attack != "dfme" or "random_tail_edit" not in config):
-        raise ValueError("random-tail requires the DFME attack and a random_tail_edit configuration")
+        raise ValueError("ranking edits require DFME and a random_tail_edit configuration")
+    if learned_edit and "learning_progress" not in config:
+        raise ValueError("Scheme A requires a learning_progress configuration")
     teacher, teacher_checkpoint, teacher_state = _load_teacher(
         config, split, "none" if edited else defense, run_root, device)
     teacher_sha256 = _identity(teacher_checkpoint)
@@ -292,6 +303,15 @@ def _run_attack(config: dict, split, defense: str, attack: str,
                               "use a new run_root to start fresh")
     checkpoint_identity = {"attack": attack, "defense": defense, "data_sha256": split.source_sha256,
                            "config_sha256": config["_config_sha256"], "teacher_sha256": teacher_sha256}
+    api = config["api"]
+    editor = None
+    if learned_edit:
+        print("a/dfme | preparing frozen defender proxy", flush=True)
+        editor, defense_setup = prepare_editor(teacher, split, config, device)
+        print(f"a/dfme | defender proxy ready | {defense_setup['setup_seconds']:.1f}s", flush=True)
+        set_seed(config["seed"])
+    elif edited:
+        editor = RandomTailEdit(k=api["topk"], **config["random_tail_edit"])
     torch.manual_seed(config["seed"] + 2001)
     student = _model(config, split.n_items).to(device)
     optimizer = source_optimizer(student, lr=settings["lr"],
@@ -304,8 +324,6 @@ def _run_attack(config: dict, split, defense: str, attack: str,
         training_steps += 1
 
     handle = optimizer.register_step_post_hook(count_step)
-    api = config["api"]
-    editor = RandomTailEdit(k=api["topk"], **config["random_tail_edit"]) if edited else None
     oracle = RankingOracle(teacher, k=api["topk"],
                            max_requests=api["max_requests"],
                            batch_size=api["batch_size"], cache=api.get("cache", True), device=device,
@@ -332,10 +350,15 @@ def _run_attack(config: dict, split, defense: str, attack: str,
         generator = generate_random if attack == "random" else generate_dfme
         terminal_samples = [] if proxy_validation is not None else None
         print(f"{defense}/{attack} | preparing synthetic training data", flush=True)
+        def generation_progress(done, total):
+            elapsed = time.perf_counter() - start
+            print(f"a/dfme | generated {done}/{total} sequences | {elapsed:.1f}s elapsed", flush=True)
+
         samples = generator(oracle, n_sequences=settings["n_sequences"],
                                 sequence_len=settings["sequence_len"],
                                 n_items=split.n_items, rng=rng,
-                                batch_size=settings["generation_batch_size"], terminal_samples=terminal_samples)
+                                batch_size=settings["generation_batch_size"], terminal_samples=terminal_samples,
+                                **({"progress": generation_progress} if learned_edit else {}))
         generation_seconds = time.perf_counter() - start
         append_jsonl(progress_log, {"event": "attack_generation", "seconds": generation_seconds,
                                     "training_rows": len(samples)})
@@ -427,6 +450,8 @@ def _run_attack(config: dict, split, defense: str, attack: str,
                         metadata={**checkpoint_identity, "query_dataset_sha256": query_sha256,
                                   "oracle_counts": oracle.counters()})
     eval_batch_size = config["training"]["eval_batch_size"]
+    if learned_edit:
+        generation_stats = editor.stats()
     target_api = RankingOracle(teacher, k=api["topk"], batch_size=api["batch_size"], device=device,
                                editor=editor) if edited else None
     teacher_metrics = evaluate(teacher, split, mode="full", device=device,
@@ -440,6 +465,15 @@ def _run_attack(config: dict, split, defense: str, attack: str,
                                           batch_size=eval_batch_size, ranking_api=clean_api),
             "target_evaluation_query_counts": target_api.counters(),
         }
+    if learned_edit:
+        cumulative = editor.stats()
+        defense_setup["generation"] = {**generation_stats, "total_seconds": generation_seconds}
+        defense_setup["target_evaluation"] = {
+            "candidate_counts": [end - start for start, end in zip(generation_stats["candidate_counts"],
+                                                                     cumulative["candidate_counts"])],
+            "editor_seconds": cumulative["editor_seconds"] - generation_stats["editor_seconds"],
+        }
+        edit_evaluation["learning_progress"] = defense_setup
     student_metrics = evaluate(student, split, mode="full", teacher=reference if formal else teacher,
                                device=device, batch_size=eval_batch_size)
     sampled_metrics = None
@@ -489,7 +523,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["preprocess", "train-teacher", "run-attack"])
     parser.add_argument("--config", default="configs/gro_first/ml1m_sasrec_seed42.json")
-    parser.add_argument("--defense", choices=["none", "gro", "continued-clean", "random-tail"])
+    parser.add_argument("--defense", choices=["none", "gro", "continued-clean", "random-tail", "a"])
     parser.add_argument("--attack", choices=["random", "dfme", "become"])
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--epochs", type=int)
@@ -508,9 +542,11 @@ def main() -> None:
     if args.command == "run-attack" and args.attack is None:
         parser.error("--attack is required")
     config = _configuration(args.config)
-    if args.defense == "random-tail" and (args.command != "run-attack" or args.attack != "dfme"
-                                          or "random_tail_edit" not in config):
-        parser.error("random-tail requires run-attack, DFME and a random_tail_edit configuration")
+    if args.defense in {"random-tail", "a"} and (args.command != "run-attack" or args.attack != "dfme"
+                                                   or "random_tail_edit" not in config):
+        parser.error("ranking edits require run-attack, DFME and a random_tail_edit configuration")
+    if args.defense == "a" and "learning_progress" not in config:
+        parser.error("Scheme A requires a learning_progress configuration")
     if args.command == "train-teacher" and "teacher_config" in config:
         parser.error(f"train teachers with their source configuration: {config['teacher_config']}")
     if config.get("protocol") == "unified-defense-v1" and args.epochs is not None:

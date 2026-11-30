@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from atrs.a_defense import candidate_objectives
 from atrs.api import BudgetExhausted, RandomTailEdit, RankingOracle
 from atrs.attacks import Sample, generate_dfme, generate_random, pairwise_loss
 from atrs.cli import _save_queries
@@ -146,6 +147,19 @@ def test_learning_progress_counterfactual_reuses_the_same_adam_state():
     for key, state in optimizer.state_dict()["state"].items():
         for field, value in state.items():
             torch.testing.assert_close(value, original["state"][key][field])
+
+
+def test_scheme_a_batched_score_matches_dfme_loss_derivative():
+    scores = torch.tensor([[0., 0., 1., 3., 0., 3.], [0., 1., 2., 0., 4., 1.]], requires_grad=True)
+    direction = torch.tensor([[0., 2., 1., -1., 4., -2.], [0., -3., 2., 1., 0., -1.]])
+    candidates = torch.tensor([[[1, 2, 3], [1, 4, 2]], [[2, 3, 4], [2, 4, 1]]])
+    negatives = torch.tensor([[5, 4, 5], [5, 3, 5]])
+    predicted = candidate_objectives(scores, direction, candidates, negatives, 1., 2.)
+    for row in range(len(scores)):
+        for index, candidate in enumerate(candidates[row]):
+            loss = pairwise_loss(scores[row:row + 1], candidate[None], negatives[row:row + 1], 1., 2.)
+            gradient, = torch.autograd.grad(loss, scores)
+            torch.testing.assert_close(predicted[row, index], -(gradient * direction).sum())
 
 
 @pytest.mark.parametrize("generate", [generate_random, generate_dfme])
