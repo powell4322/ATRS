@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from atrs.a_defense import candidate_objectives
+from atrs.a_defense import candidate_objectives, joint_objectives
 from atrs.api import BudgetExhausted, RandomTailEdit, RankingOracle
 from atrs.attacks import Sample, generate_dfme, generate_random, pairwise_loss
 from atrs.cli import _save_queries
@@ -160,6 +160,14 @@ def test_scheme_a_batched_score_matches_dfme_loss_derivative():
             loss = pairwise_loss(scores[row:row + 1], candidate[None], negatives[row:row + 1], 1., 2.)
             gradient, = torch.autograd.grad(loss, scores)
             torch.testing.assert_close(predicted[row, index], -(gradient * direction).sum())
+
+
+def test_joint_defense_uses_balanced_per_query_scores_and_ignores_constant_terms():
+    current = torch.tensor([[5., 7., 9.], [2., 2., 2.]])
+    future = torch.tensor([[30., 50., 10.], [1., 4., 2.]])
+    out = joint_objectives(current, future, .5)
+    torch.testing.assert_close(out, torch.tensor([[.25, .75, .5], [0., .5, 1. / 6.]]))
+    assert out.argmax(dim=1).tolist() == [1, 1]
 
 
 @pytest.mark.parametrize("generate", [generate_random, generate_dfme])

@@ -33,6 +33,35 @@
 
 结束后下载 `/root/workspace/ATRS-a-dfme-formal/atrs-ml1m-sasrec-seed42-a-dfme-100.tar.gz`。本地诊断入口为 `bash scripts/run_a_split_probe.sh`。[CPU 诊断结果](06_RESULTS.md#a-split-probe)
 
+<a id="formal-ablation-dfme"></a>
+
+## 同一实例顺序运行 A、B 和 A+B
+
+将 `ATRS-a-b-dfme-formal.bundle` 和教师 ZIP 上传到 `/root`。进入 `tmux new -As atrs-dfme-ablation`，粘贴下面整段。每组沿用同一个 `split` 编辑预算和 DFME 正式配置。
+
+```bash
+(
+  set -e -o pipefail
+  project=/root/workspace/ATRS-a-b-dfme-formal
+  bundle=/root/ATRS-a-b-dfme-formal.bundle
+  zip=/root/ATRS-ML1M-SASRec-seed42-teachers.zip
+  mkdir -p /root/workspace
+  if [ ! -d "$project/.git" ]; then
+    git clone --branch codex/random-tail-dfme "$bundle" "$project"
+  fi
+
+  cd "$project"
+  weight=runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt
+  unzip -n "$zip" "$weight"
+  printf '%s  %s\n' 4d61eaee20323dd29881eaf8d7e4660c62be2aa4a58e9b74d28c23b73ac07ece "$weight" | sha256sum -c -
+  bash scripts/run_a_dfme.sh formal all
+)
+```
+
+已有 A 任务时，使用 `bash scripts/run_a_dfme.sh formal remaining`，依次跑 B、A+B。终端每组完成后打印单组包路径，全部完成后打印合并包 `atrs-ml1m-sasrec-seed42-dfme-all-100.tar.gz` 或 `atrs-ml1m-sasrec-seed42-dfme-remaining-100.tar.gz`。
+
+上一轮同预算随机 `split` 实测 1 小时 43 分。以三次基础运行估算约 5 小时 8 分，另计准备代理、B 离线标定和 A/A+B 的选表开销。正式运行显示序列生成的 ETA，开始蒸馏后另显示训练 ETA。短测使用本地 `bash scripts/run_a_dfme.sh smoke all`。
+
 ## 矩池云运行 DFME 排名区间替换对照
 
 使用自己的 CUDA 实例。把 `ATRS-ML1M-SASRec-seed42-teachers.zip` 上传到 `/root`。如果服务器连 GitHub 不稳定，也把 `ATRS-dfme-rank-bands.bundle` 上传到 `/root`。每次从原排名第 101–200 位无放回抽 10 项，比较第 20–30 位换 10 项、第 50–60 位换 10 项，以及两个区间各换 5 项。

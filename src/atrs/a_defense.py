@@ -1,4 +1,4 @@
-"""Scheme A, using a frozen defender proxy to select a split-band edit."""
+"""Frozen defender proxy and split-band selection for A, B and A+B."""
 from __future__ import annotations
 
 import random
@@ -30,6 +30,15 @@ def candidate_objectives(scores, direction, candidates, negatives, margin_rank, 
     return -(intra + inter)
 
 
+def joint_objectives(current, future, weight):
+    def normalize(values):
+        centered = values - values.amin(dim=1, keepdim=True)
+        width = centered.amax(dim=1, keepdim=True)
+        return centered / torch.where(width > 0, width, 1.)
+
+    return weight * normalize(current) + (1 - weight) * normalize(future)
+
+
 class LearningProgressEditor:
     def __init__(self, student, reference, *, k: int, edit: dict, candidates: int,
                  margin_rank: float, margin_neg: float):
@@ -51,6 +60,9 @@ class LearningProgressEditor:
         self.reference_loss = float(loss.detach())
         self.selected = Counter()
         self.seconds = 0.0
+        self.mode = "a"
+        self.query_values = None
+        self.joint_weight = None
 
     def _negatives(self, context, candidates):
         rng = random.Random(f"{self.seed}:{context}:a-negatives")
@@ -63,9 +75,7 @@ class LearningProgressEditor:
                 forbidden.add(item)
         return negatives
 
-    @torch.no_grad()
-    def edit_batch(self, contexts, rankings):
-        started = time.perf_counter()
+    def current_objectives(self, contexts, lists, candidate_ids):
         # SASRec numbers non-padding positions. Trim padding common to the whole batch.
         width = min(self.student.max_len, max(map(len, contexts)))
         tokens = torch.tensor([left_pad(context, width) for context in contexts], device=self.device)
@@ -73,15 +83,29 @@ class LearningProgressEditor:
             lambda params: torch.func.functional_call(self.student, params, (tokens,), {"last_only": True}),
             (self.params,), (self.direction,),
         )
+        negatives = [self._negatives(context, candidates) for context, candidates in zip(contexts, lists)]
+        return candidate_objectives(primal, tangent, candidate_ids, torch.tensor(negatives, device=self.device),
+                                    self.margin_rank, self.margin_neg)
+
+    @torch.no_grad()
+    def edit_batch(self, contexts, rankings):
+        started = time.perf_counter()
         lists = [[editor(context, ranking) for editor in self.editors]
                  for context, ranking in zip(contexts, rankings)]
-        negatives = [self._negatives(context, candidates) for context, candidates in zip(contexts, lists)]
-        objectives = candidate_objectives(primal, tangent, torch.tensor(lists, device=self.device),
-                                          torch.tensor(negatives, device=self.device),
-                                          self.margin_rank, self.margin_neg)
+        ids = torch.tensor(lists, device=self.device)
+        if self.mode == "a":
+            objectives = self.current_objectives(contexts, lists, ids)
+        else:
+            # Under uniform DFME sampling the unedited list's mean is a constant.
+            future = -self.query_values[ids].mean(dim=-1)
+            if self.mode == "b":
+                objectives = future
+            else:
+                current = self.current_objectives(contexts, lists, ids)
+                objectives = joint_objectives(current, future, self.joint_weight)
         # torch.max picks candidate zero, the matched random control, on an exact tie.
         if not torch.isfinite(objectives).all().item():
-            raise RuntimeError("Scheme A produced a non-finite selection score")
+            raise RuntimeError(f"Scheme {self.mode} produced a non-finite selection score")
         chosen = objectives.argmax(dim=1).tolist()
         self.selected.update(chosen)
         self.seconds += time.perf_counter() - started
@@ -92,7 +116,56 @@ class LearningProgressEditor:
                 "editor_seconds": self.seconds}
 
 
-def prepare_editor(teacher, split, config, device: str):
+@torch.no_grad()
+def calibrate_query_values(editor, teacher, samples, config, device: str):
+    """Estimate short-horizon query values offline using clean continuation rankings."""
+    started = time.perf_counter()
+    policy = config["query_value"]
+    api = config["api"]
+    n_items = editor.student.n_items
+    pool_end = editor.pool_end
+    rng = random.Random(config["seed"] + 5001)
+    distinct = list(dict.fromkeys(sample.prefix for sample in samples))
+    prefixes = rng.sample(distinct, min(policy["prefixes"], len(distinct)))
+    base = RankingOracle(teacher, k=pool_end, batch_size=api["batch_size"], device=device, cache=False)
+    rankings = base.predict_topk(prefixes)
+    edit_ranks = [rank - 1 for start, end, _ in config["random_tail_edit"]["bands"]
+                  for rank in range(start, end + 1)]
+    per_side = policy["successors_per_prefix"] // 2
+    continuations = []
+    for prefix, ranking in zip(prefixes, rankings):
+        old_items = [ranking[rank] for rank in edit_ranks]
+        donors = ranking[editor.k:pool_end]
+        next_items = rng.sample(old_items, per_side) + rng.sample(donors, per_side)
+        continuations.extend(prefix + (item,) for item in next_items)
+
+    next_oracle = RankingOracle(teacher, k=editor.k, batch_size=api["batch_size"], device=device, cache=False)
+    responses = next_oracle.predict_topk(continuations)
+    sums, counts = [0.0] * (n_items + 1), [0] * (n_items + 1)
+    for start in range(0, len(responses), api["batch_size"]):
+        contexts = continuations[start:start + api["batch_size"]]
+        lists = [[ranking] for ranking in responses[start:start + api["batch_size"]]]
+        ids = torch.tensor(lists, device=device)
+        values = -editor.current_objectives(contexts, lists, ids).squeeze(dim=1)
+        if not torch.isfinite(values).all().item():
+            raise RuntimeError("query-value calibration produced a non-finite score")
+        for context, value in zip(contexts, values.tolist()):
+            item = context[-1]
+            sums[item] += value
+            counts[item] += 1
+    prior = sum(sums) / len(continuations)
+    shrinkage = policy["shrinkage"]
+    estimates = [(total + shrinkage * prior) / (count + shrinkage) if count else prior
+                 for count, total in zip(counts, sums)]
+    editor.query_values = torch.tensor(estimates, device=device)
+    return {"settings": policy, "calibration_prefixes": len(prefixes), "observations": len(continuations),
+            "observed_items": sum(count > 0 for count in counts), "item_catalog_size": n_items,
+            "prior_mean": prior, "item_observation_counts": counts, "item_values": estimates,
+            "base_query_counts": base.counters(), "continuation_query_counts": next_oracle.counters(),
+            "seconds": time.perf_counter() - started}
+
+
+def prepare_editor(teacher, split, config, device: str, *, mode: str = "a"):
     started = time.perf_counter()
     policy = config["learning_progress"]
     settings = config["attacks"]["dfme"]
@@ -123,7 +196,13 @@ def prepare_editor(teacher, split, config, device: str):
     editor = LearningProgressEditor(student, reference, k=api["topk"], edit=config["random_tail_edit"],
                                     candidates=policy["candidates"], margin_rank=settings["margin_rank"],
                                     margin_neg=settings["margin_neg"])
-    return editor, {"settings": policy, "warmup_query_counts": source.counters(), "warmup_losses": losses,
-                    "reference_window_indices": indices, "reference_loss": editor.reference_loss,
-                    "candidate_negative_sampling": "shared uniform outside candidate union, without replacement",
-                    "setup_seconds": time.perf_counter() - started}
+    details = {"settings": policy, "warmup_query_counts": source.counters(), "warmup_losses": losses,
+               "reference_window_indices": indices, "reference_loss": editor.reference_loss,
+               "candidate_negative_sampling": "shared uniform outside candidate union, without replacement"}
+    if mode in {"b", "a+b"}:
+        print(f"{mode}/dfme | preparing offline next-query value table", flush=True)
+        editor.mode = mode
+        editor.joint_weight = config["query_value"]["joint_a_weight"]
+        details["query_value"] = calibrate_query_values(editor, teacher, samples, config, device)
+    details["setup_seconds"] = time.perf_counter() - started
+    return editor, details

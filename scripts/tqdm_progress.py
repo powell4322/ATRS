@@ -9,7 +9,7 @@ from typing import TextIO
 
 
 EPOCH_LINE = re.compile(
-    r"(?P<label>(?:none|gro|continued-clean|random-tail|a)/(?:random|dfme|become)(?: phase=\d+)?) "
+    r"(?P<label>(?:none|gro|continued-clean|random-tail|a\+b|a|b)/(?:random|dfme|become)(?: phase=\d+)?) "
     r"\[[#-]+\] (?P<epoch>\d+)/(?P<total>\d+) \| (?P<details>.+)"
 )
 

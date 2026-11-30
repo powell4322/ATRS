@@ -1,0 +1,6 @@
+{
+  "prefixes": 512,
+  "successors_per_prefix": 8,
+  "shrinkage": 4.0,
+  "joint_a_weight": 0.5
+}

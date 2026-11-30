@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -23,6 +24,10 @@ from .model import SASRec
 from .training import (SASWindows, append_jsonl, git_commit, load_checkpoint,
                        linear_warmup_decay, print_epoch_progress, save_checkpoint,
                        set_seed, source_optimizer)
+
+
+LEARNED_EDIT_DEFENSES = {"a", "b", "a+b"}
+RANK_EDIT_DEFENSES = {"random-tail", *LEARNED_EDIT_DEFENSES}
 
 
 def _configuration(path: str) -> dict:
@@ -61,6 +66,20 @@ def _configuration(path: str) -> dict:
         if ("random_tail_edit" not in config or "bands" not in config["random_tail_edit"]
                 or any(type(policy.get(key)) is not int or policy[key] < value for key, value in minimum.items())):
             raise ValueError("Scheme A requires valid learning_progress settings and rank-band edits")
+    if "query_value" in config:
+        policy = config["query_value"]
+        prefixes, successors = policy.get("prefixes"), policy.get("successors_per_prefix")
+        shrinkage, weight = policy.get("shrinkage"), policy.get("joint_a_weight")
+        if ("learning_progress" not in config or type(prefixes) is not int or prefixes < 1
+                or type(successors) is not int or successors < 2 or successors % 2
+                or type(shrinkage) not in (int, float) or not math.isfinite(shrinkage) or shrinkage < 0
+                or type(weight) not in (int, float) or not 0 <= weight <= 1):
+            raise ValueError("B needs valid query-value calibration settings and a frozen learning progress proxy")
+        edit = config["random_tail_edit"]
+        capacity = min(sum(end - start + 1 for start, end, _ in edit["bands"]),
+                       edit["pool_end"] - config["api"]["topk"])
+        if successors // 2 > capacity:
+            raise ValueError("query-value calibration exceeds the editable and donor pools")
     if "teacher_config" in config:
         source = Path(config["teacher_config"])
         teacher = json.loads(source.read_text(encoding="utf-8"))
@@ -273,12 +292,14 @@ def _fit_teacher(config: dict, split, defense: str, run_root: Path,
 def _run_attack(config: dict, split, defense: str, attack: str,
                 run_root: Path, device: str) -> None:
     set_seed(config["seed"])
-    learned_edit = defense == "a"
-    edited = defense in {"random-tail", "a"}
+    learned_edit = defense in LEARNED_EDIT_DEFENSES
+    edited = defense in RANK_EDIT_DEFENSES
     if edited and (attack != "dfme" or "random_tail_edit" not in config):
         raise ValueError("ranking edits require DFME and a random_tail_edit configuration")
     if learned_edit and "learning_progress" not in config:
-        raise ValueError("Scheme A requires a learning_progress configuration")
+        raise ValueError("learned ranking edits require a learning_progress configuration")
+    if defense in {"b", "a+b"} and "query_value" not in config:
+        raise ValueError("B and A+B require a query_value configuration")
     teacher, teacher_checkpoint, teacher_state = _load_teacher(
         config, split, "none" if edited else defense, run_root, device)
     teacher_sha256 = _identity(teacher_checkpoint)
@@ -306,9 +327,9 @@ def _run_attack(config: dict, split, defense: str, attack: str,
     api = config["api"]
     editor = None
     if learned_edit:
-        print("a/dfme | preparing frozen defender proxy", flush=True)
-        editor, defense_setup = prepare_editor(teacher, split, config, device)
-        print(f"a/dfme | defender proxy ready | {defense_setup['setup_seconds']:.1f}s", flush=True)
+        print(f"{defense}/dfme | preparing frozen defender proxy", flush=True)
+        editor, defense_setup = prepare_editor(teacher, split, config, device, mode=defense)
+        print(f"{defense}/dfme | defender proxy ready | {defense_setup['setup_seconds']:.1f}s", flush=True)
         set_seed(config["seed"])
     elif edited:
         editor = RandomTailEdit(k=api["topk"], **config["random_tail_edit"])
@@ -352,7 +373,9 @@ def _run_attack(config: dict, split, defense: str, attack: str,
         print(f"{defense}/{attack} | preparing synthetic training data", flush=True)
         def generation_progress(done, total):
             elapsed = time.perf_counter() - start
-            print(f"a/dfme | generated {done}/{total} sequences | {elapsed:.1f}s elapsed", flush=True)
+            eta_minutes = elapsed * (total - done) / (60 * done)
+            print(f"{defense}/dfme | generated {done}/{total} sequences | {elapsed:.1f}s elapsed | "
+                  f"generation ETA {eta_minutes:.1f} min", flush=True)
 
         samples = generator(oracle, n_sequences=settings["n_sequences"],
                                 sequence_len=settings["sequence_len"],
@@ -523,7 +546,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["preprocess", "train-teacher", "run-attack"])
     parser.add_argument("--config", default="configs/gro_first/ml1m_sasrec_seed42.json")
-    parser.add_argument("--defense", choices=["none", "gro", "continued-clean", "random-tail", "a"])
+    parser.add_argument("--defense", choices=["none", "gro", "continued-clean", *sorted(RANK_EDIT_DEFENSES)])
     parser.add_argument("--attack", choices=["random", "dfme", "become"])
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--epochs", type=int)
@@ -542,11 +565,13 @@ def main() -> None:
     if args.command == "run-attack" and args.attack is None:
         parser.error("--attack is required")
     config = _configuration(args.config)
-    if args.defense in {"random-tail", "a"} and (args.command != "run-attack" or args.attack != "dfme"
-                                                   or "random_tail_edit" not in config):
+    if args.defense in RANK_EDIT_DEFENSES and (args.command != "run-attack" or args.attack != "dfme"
+                                              or "random_tail_edit" not in config):
         parser.error("ranking edits require run-attack, DFME and a random_tail_edit configuration")
-    if args.defense == "a" and "learning_progress" not in config:
-        parser.error("Scheme A requires a learning_progress configuration")
+    if args.defense in LEARNED_EDIT_DEFENSES and "learning_progress" not in config:
+        parser.error("learned ranking edits require a learning_progress configuration")
+    if args.defense in {"b", "a+b"} and "query_value" not in config:
+        parser.error("B and A+B require a query_value configuration")
     if args.command == "train-teacher" and "teacher_config" in config:
         parser.error(f"train teachers with their source configuration: {config['teacher_config']}")
     if config.get("protocol") == "unified-defense-v1" and args.epochs is not None:

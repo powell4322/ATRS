@@ -95,7 +95,7 @@ def load_complete_matrix(config: dict, config_hash: str, run_root: Path, *,
                                ("student_full", student_names)):
             for name in names:
                 checked_metric(result, section, name)
-        if defense in {"random-tail", "a"}:
+        if defense in {"random-tail", "a", "b", "a+b"}:
             clean = result["clean_top100_full"]
             evaluation_queries = result["target_evaluation_query_counts"]
             settings = config["attacks"][attack]
@@ -112,19 +112,36 @@ def load_complete_matrix(config: dict, config_hash: str, run_root: Path, *,
                 raise ValueError(f"{path}: inconsistent DFME generation budget")
             for name in ("recall@10", "ndcg@10"):
                 checked_metric(result, "clean_top100_full", name)
-        if defense == "a":
+        if defense in {"a", "b", "a+b"}:
             details = result["learning_progress"]
             policy = config["learning_progress"]
             warmup = details["warmup_query_counts"]
             if (details["settings"] != policy or len(details["warmup_losses"]) != policy["warmup_epochs"]
                     or warmup["generated_sequences"] != policy["warmup_sequences"]
                     or warmup["requested_prefixes"] != policy["warmup_sequences"] * policy["warmup_length"]):
-                raise ValueError(f"{path}: inconsistent Scheme A warm-up")
+                raise ValueError(f"{path}: inconsistent defender proxy warm-up")
             for phase, expected in (("generation", requests), ("target_evaluation", evaluation_queries["oracle_requests"])):
                 selected = details[phase]["candidate_counts"]
                 if (len(selected) != policy["candidates"] or any(type(n) is not int or n < 0 for n in selected)
                         or sum(selected) != expected):
-                    raise ValueError(f"{path}: inconsistent Scheme A candidate counts in {phase}")
+                    raise ValueError(f"{path}: inconsistent candidate counts in {phase}")
+        if defense in {"b", "a+b"}:
+            calibration = details["query_value"]
+            query_policy = config["query_value"]
+            prefixes = calibration["calibration_prefixes"]
+            observations = calibration["observations"]
+            item_counts = calibration["item_observation_counts"]
+            item_values = calibration["item_values"]
+            if (calibration["settings"] != query_policy or not 0 < prefixes <= query_policy["prefixes"]
+                    or observations != prefixes * query_policy["successors_per_prefix"]
+                    or calibration["base_query_counts"]["requested_prefixes"] != prefixes
+                    or calibration["continuation_query_counts"]["requested_prefixes"] != observations
+                    or len(item_counts) != len(item_values) or len(item_counts) != calibration["item_catalog_size"] + 1
+                    or any(type(n) is not int or n < 0 for n in item_counts)
+                    or not all(math.isfinite(value) for value in item_values)
+                    or sum(item_counts) != observations
+                    or sum(n > 0 for n in item_counts) != calibration["observed_items"]):
+                raise ValueError(f"{path}: inconsistent offline query-value calibration")
         rows.append((path, result))
     if len(commits) != 1:
         raise ValueError(f"matrix spans multiple Git commits: {sorted(commits)}")
@@ -181,7 +198,7 @@ def write_formal_report(report: Path, archive_root: Path) -> None:
         metrics = " | ".join(f"{value:.6f}" for value in numbers)
         link = Path(os.path.relpath(path, report.parent)).as_posix()
         lines.append(f"| {result['seed']} | {result['attack']} | {result['defense']} | {metrics} | [JSON]({link}) |")
-    edited = [result for _, result in rows if result["defense"] in {"random-tail", "a"}]
+    edited = [result for _, result in rows if result["defense"] in {"random-tail", "a", "b", "a+b"}]
     if edited:
         lines.extend(["", "## Top-100 接口效用对照", "",
                       "两组均对返回的 Top-100 应用测试历史过滤，再按前 10 个可展示物品计分。", "",

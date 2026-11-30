@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from atrs.cli import _configuration, _identity
+from atrs.cli import LEARNED_EDIT_DEFENSES, RANK_EDIT_DEFENSES, _configuration, _identity
 from atrs.training import git_commit
 from export_results import publish
 from plot_training import write_training_plot
@@ -60,7 +60,7 @@ def main() -> None:
                         default=["configs/gro_first/ml1m_sasrec_seed42.json"],
                         help="configuration files; defaults to seed 42 only")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--defenses", nargs="+", choices=["none", "gro", "random-tail", "a"], default=["none", "gro"],
+    parser.add_argument("--defenses", nargs="+", choices=["none", "gro", *sorted(RANK_EDIT_DEFENSES)], default=["none", "gro"],
                         help="defenses to run; defaults to the None/GRO comparison")
     parser.add_argument("--attacks", nargs="+", choices=["random", "dfme", "become"],
                         default=["dfme"], help="attacks to run; defaults to DFME only")
@@ -73,11 +73,13 @@ def main() -> None:
         config = _configuration(filename)
         if config.get("protocol") != "unified-defense-v1":
             raise ValueError("run_formal uses configs with the unified-defense-v1 protocol")
-        if {"random-tail", "a"}.intersection(args.defenses) and (
+        if RANK_EDIT_DEFENSES.intersection(args.defenses) and (
                 set(args.attacks) != {"dfme"} or "random_tail_edit" not in config):
             parser.error("ranking edits require DFME and a random_tail_edit configuration")
-        if "a" in args.defenses and "learning_progress" not in config:
-            parser.error("Scheme A requires a learning_progress configuration")
+        if LEARNED_EDIT_DEFENSES.intersection(args.defenses) and "learning_progress" not in config:
+            parser.error("learned ranking edits require a learning_progress configuration")
+        if {"b", "a+b"}.intersection(args.defenses) and "query_value" not in config:
+            parser.error("B and A+B require a query_value configuration")
         root = Path(config["run_root"])
         logs = root / "logs"
         logs.mkdir(parents=True, exist_ok=True)
