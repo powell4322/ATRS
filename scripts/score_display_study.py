@@ -64,16 +64,54 @@ def digest(value):
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
-def check_display_readings(readings, display):
+def set_display_precision(device):
+    if device.startswith("cuda"):
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+
+
+def check_display_readings(readings, display, *, check_tail=True):
     if set(readings) != {"clean", *ARMS["pair"]}:
         raise ValueError("requires Clean and both paired teacher display readings")
+    cutoffs = DISPLAY_METRICS if check_tail else DISPLAY_METRICS[:2]
     for arm, row in readings.items():
         metrics = row["metrics"]
         if (metrics["users"] != display["test_users"] or
                 row["ordered_top10_matches_clean"] != display["test_users"] or
                 any(f"{metrics[k]:.6f}" != f"{display['methods'][arm]['metrics'][k]:.6f}"
-                    for k in DISPLAY_METRICS)):
+                    for k in cutoffs)):
             raise ValueError(f"teacher display disagrees with the frozen evaluation for {arm}: {metrics}")
+
+
+def display_tail_deltas(readings, display):
+    return {arm: row["metrics"]["ndcg@50"] - display["methods"][arm]["metrics"]["ndcg@50"]
+            for arm, row in readings.items()}
+
+
+def display_tail_matches(readings, display):
+    return all(f"{row['metrics']['ndcg@50']:.6f}" == f"{display['methods'][arm]['metrics']['ndcg@50']:.6f}"
+               for arm, row in readings.items())
+
+
+def verify_display_regression(readings, display, regression):
+    reference = regression.get("cpu_reference") if regression else None
+    if reference is None:
+        check_display_readings(readings, display)
+        return
+    if (regression.get("device") != "cuda" or regression.get("tail_deltas") != display_tail_deltas(readings, display)
+            or any(not math.isfinite(row["metrics"]["ndcg@50"]) or not 0 <= row["metrics"]["ndcg@50"] <= 1
+                   for row in readings.values())):
+        raise ValueError("CUDA display tail comparison lacks consistent provenance")
+    check_display_readings(readings, display, check_tail=False)
+    check_display_readings(reference, display)
+    for arm, row in readings.items():
+        for readout in (row, reference[arm]):
+            expected_edits = {"0" if arm == "clean" else "10": display["test_users"]}
+            audit = readout.get("tail_cost_audit", {})
+            if (readout.get("edit_histogram") != expected_edits or readout.get("edit_fallbacks") != 0
+                    or (arm == "constrained_a_plus_b" and
+                        (audit.get("requests"), audit.get("selected_cost_violations")) != (display["test_users"], 0))):
+                raise ValueError(f"teacher regression violated the checked display invariants for {arm}")
 
 
 def verify(manifest, base, display):
@@ -88,7 +126,7 @@ def verify(manifest, base, display):
     if formal_factorial and (manifest.get("fixed_epoch") != 100 or not digest(manifest.get("pair_manifest_sha256"))):
         raise ValueError("formal factorial requires the paired provenance and the fixed epoch 100")
     if formal_pair or "display_readings" in manifest:
-        check_display_readings(manifest["display_readings"], display)
+        verify_display_regression(manifest["display_readings"], display, manifest.get("display_regression"))
     cells = manifest["cells"]
     headers = {}
     if set(cells) != set(ARMS[study]):
@@ -216,6 +254,9 @@ def pair_summary(output):
             values.append(f"{row['mean']:+.6f} [{lo:+.6f}, {hi:+.6f}]")
         lines.append(f"| {tag} | " + " | ".join(values) + " |")
     lines.extend(["", "差值为约束组减随机组。第 100 轮是主结果，第 80 轮检查方向，best 为补充。"])
+    regression = output["inputs"].get("display_regression", {})
+    if regression.get("cpu_reference") is not None:
+        lines.append("表中接口 NDCG@50 使用本次 CUDA 实测。CPU 回放复现了冻结归档，两个设备的读数均保存在清单。")
     gate = factorial_gate(output)
     directions = {tag: [rows[m] < 0 for m in PAIR_ENDPOINTS] for tag, rows in gate["differences"].items()}
     if gate["eligible"]:
@@ -288,6 +329,7 @@ def main():
     cfg = _configuration(str(CONFIG))
     split = _configured_split(cfg)
     torch.set_num_threads(2)
+    set_display_precision(args.device)
     teacher, teacher_path, _ = _load_teacher(cfg, split, "none", Path(cfg["run_root"]), args.device)
     if _identity(teacher_path) != display["teacher_sha256"] or split.source_sha256 != display["data_sha256"]:
         raise ValueError("teacher or dataset mismatch")

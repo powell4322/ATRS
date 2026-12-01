@@ -19,7 +19,9 @@ from atrs.evaluation import evaluate, synthetic_ranking_at_10
 from atrs.training import (append_jsonl, git_commit, linear_warmup_decay, print_epoch_progress,
                            save_checkpoint, set_seed, source_optimizer)
 from run_display_comparison import display_editors, display_oracle, load_matched_calibration
-from score_display_study import ARMS, BASE, CONFIG, DISPLAY_METRICS, check_display_readings, template, verify
+from score_display_study import (ARMS, BASE, CONFIG, DISPLAY_METRICS, check_display_readings,
+                                 display_tail_deltas, display_tail_matches, set_display_precision,
+                                 template, verify, verify_display_regression)
 
 
 PROTOCOL = "display_utility_v1"
@@ -228,6 +230,7 @@ def main():
     if args.threads < 1 or args.output.exists() or (args.device == "cuda" and not torch.cuda.is_available()):
         parser.error("requires positive threads, a fresh output directory, and CUDA if requested")
     torch.set_num_threads(args.threads)
+    set_display_precision(args.device)
     display = json.loads(BASE.read_bytes())
     config = _configuration(str(CONFIG))
     split = _configured_split(config)
@@ -248,10 +251,24 @@ def main():
     if args.mode == "smoke":
         check_split = replace(split, train={u: split.train[u] for u in split.users[:16]})
     readings = verify_display(teacher, check_split, config, editors, args.device)
-    write_json(args.output / "teacher_display.json",
-               {"protocol": PROTOCOL, "device": args.device, "mode": args.mode, "display_readings": readings})
+    report_path = args.output / "teacher_display.json"
+    regression = {"device": args.device, "torch_version": str(torch.__version__)}
     if args.mode != "smoke":
-        check_display_readings(readings, display)
+        regression["tail_deltas"] = display_tail_deltas(readings, display)
+    report = {"protocol": PROTOCOL, "device": args.device, "mode": args.mode,
+              "display_readings": readings, "display_regression": regression}
+    write_json(report_path, report)
+    if args.mode != "smoke":
+        if args.device == "cuda" and not display_tail_matches(readings, display):
+            check_display_readings(readings, display, check_tail=False)
+            print("CUDA NDCG@50 differs from the archive; verifying the same inputs on CPU", flush=True)
+            set_seed(seed)
+            cpu_teacher, _, _ = _load_teacher(config, split, "none", Path(config["run_root"]), "cpu")
+            cpu_editors, _ = display_editors(cpu_teacher, split, config, "cpu", table)
+            regression["cpu_reference"] = verify_display(cpu_teacher, split, config, cpu_editors, "cpu")
+            write_json(report_path, report)
+        verify_display_regression(readings, display, regression)
+        print("Teacher display regression verified", flush=True)
     if args.mode == "check":
         return
 
@@ -272,6 +289,7 @@ def main():
                 "teacher_sha256": teacher_hash, "seed": seed, "device": args.device}
     manifest = template("pair", display)
     manifest.update({"mode": args.mode, "git_commit": git_commit(), "display_readings": readings,
+                     "display_regression": regression,
                      "dfme": settings, "validation_every": validation_every,
                      "fixed_epochs": fixed_epochs, "optimizer_weight_decay": config["training"]["weight_decay"],
                      "source_config_sha256": config["_config_sha256"], "b_result_sha256": calibration_hash,

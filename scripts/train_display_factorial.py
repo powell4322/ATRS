@@ -13,7 +13,7 @@ from atrs.attacks import Sample
 from atrs.cli import _configuration, _configured_split, _identity, _load_teacher
 from atrs.training import git_commit, set_seed
 from run_display_comparison import display_editors, display_oracle, load_matched_calibration
-from score_display_study import BASE, CONFIG, factorial_gate, template, verify
+from score_display_study import BASE, CONFIG, factorial_gate, set_display_precision, template, verify
 from train_display_pair import archive_arm_data, fit_arm, generate_arm, write_json
 
 
@@ -96,6 +96,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     torch.set_num_threads(2)
+    set_display_precision(args.device)
     pair_path = args.pair_manifest
     pair = json.loads(pair_path.read_bytes())
     display = json.loads(BASE.read_bytes())

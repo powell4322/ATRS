@@ -1,5 +1,6 @@
 """Regression coverage for frozen-snapshot pairing and the display readouts."""
 import json
+from copy import deepcopy
 from pathlib import Path
 import sys
 
@@ -185,3 +186,33 @@ def test_factorial_only_triggers_for_both_fixed_epochs(monkeypatch):
     row = scores["readings"]["80"]["paired_differences"]["constrained_minus_random"]
     row["ndcg@10"]["mean"] = 0.0
     assert not factorial_gate(scores)["eligible"]
+
+
+def test_cuda_tail_drift_requires_exact_cpu_reference_and_invariants(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from score_display_study import ARMS, display_tail_deltas, verify_display_regression
+
+    names = ("clean", *ARMS["pair"])
+    metrics = {"users": 4, "recall@10": .5, "ndcg@10": .25, "ndcg@50": .4}
+    display = {"test_users": 4, "methods": {name: {"metrics": metrics.copy()} for name in names}}
+    cpu = {name: {"metrics": metrics.copy(), "ordered_top10_matches_clean": 4, "edit_fallbacks": 0,
+                  "edit_histogram": {"0" if name == "clean" else "10": 4}} for name in names}
+    cpu["constrained_a_plus_b"]["tail_cost_audit"] = {"requests": 4, "selected_cost_violations": 0}
+    cuda = deepcopy(cpu)
+    protected = cuda["constrained_a_plus_b"]
+    protected["metrics"]["ndcg@50"] = .41
+    with pytest.raises(ValueError, match="frozen evaluation"):
+        verify_display_regression(cuda, display, None)
+    regression = {"device": "cuda", "tail_deltas": display_tail_deltas(cuda, display), "cpu_reference": cpu}
+    verify_display_regression(cuda, display, regression)
+    protected["metrics"]["ndcg@10"] = .26
+    with pytest.raises(ValueError, match="frozen evaluation"):
+        verify_display_regression(cuda, display, regression)
+    protected["metrics"]["ndcg@10"] = .25
+    protected["edit_histogram"] = {"9": 4}
+    with pytest.raises(ValueError, match="display invariants"):
+        verify_display_regression(cuda, display, regression)
+    protected["edit_histogram"] = {"10": 4}
+    cpu["random_split"]["metrics"]["ndcg@50"] = .42
+    with pytest.raises(ValueError, match="frozen evaluation"):
+        verify_display_regression(cuda, display, regression)
