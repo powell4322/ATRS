@@ -56,4 +56,4 @@
 
 评分入口接收已有的冻结快照。pair、joint 使用第 80、100 轮和同一合成验证规则选出的 best，factorial 使用固定更新点。清单模板标出每组的训练行数、有效前缀数、逻辑查询数、初始化及有序前缀的 SHA-256、各快照路径、SHA-256、实际 epoch/steps 和完整的合成验证检查点分数。文件路径相对于清单。快照内 metadata 记录 display_protocol（或 protocol）、study_arm、data_sha256、teacher_sha256、training_steps，另含模型配置、权重和 epoch。固定轮与 best 相同时引用同一个归档文件。正式四组或四格的生成与训练不属于该只读程序。使用真实运行记录填写清单，不能把旧协议权重改名补位。
 
-正式配对由训练入口在 `runs/display_pair_v1/` 写出 `pair_manifest.json` 和每组的进度日志、查询归档及快照。评分器校验清单后生成指标 JSON 和 Markdown 结果表。小规模冒烟另写 `smoke_manifest.json`，供检查真实短程快照。当前优先完成正式配对，再按固定轮结果决定四格。复跑命令随本轮实验交付。
+正式配对由训练入口在 `runs/display_pair_v1/` 写出 `pair_manifest.json` 和每组的进度日志、查询归档及快照。评分器校验清单后生成指标 JSON 和 Markdown 结果表。[矩池云入口](../scripts/run_display_pair.sh)依次校验资产、启动两组正式训练并评分，最后生成轻量指标包和含代理快照及查询缓存的完整包。已有正式清单时可重新执行入口完成评分和打包。小规模冒烟另写 `smoke_manifest.json`，供检查真实短程快照。当前优先完成正式配对，再按固定轮结果决定四格。复跑命令随本轮实验交付。
