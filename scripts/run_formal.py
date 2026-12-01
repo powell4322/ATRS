@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import mkdtemp
 
 import torch
 
@@ -54,16 +55,34 @@ def complete_result(path: Path, config: dict, defense: str, attack: str) -> bool
     return True
 
 
+def archive_interrupted_cell(root: Path, defense: str, attack: str) -> None:
+    cell = f"{defense}_{attack}"
+    files = [root / "checkpoints" / f"student_{cell}{suffix}.pt" for suffix in ("", "_best")]
+    files.extend([root / "queries" / f"{cell}.jsonl.gz", root / "logs" / f"student_{cell}.jsonl"])
+    existing = [path for path in files if path.exists()]
+    if existing:
+        folder = root / "interrupted"
+        folder.mkdir(exist_ok=True)
+        backup = Path(mkdtemp(prefix=f"{cell}-", dir=folder))
+        for path in existing:
+            path.replace(backup / path.name)
+        print(f"Retained interrupted cell assets: {backup}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--configs", nargs="+",
                         default=["configs/gro_first/ml1m_sasrec_seed42.json"],
                         help="configuration files; defaults to seed 42 only")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--archive-root", type=Path, default=ROOT / "result",
+                        help="base directory for verified result archives")
     parser.add_argument("--defenses", nargs="+", choices=["none", "gro", *sorted(RANK_EDIT_DEFENSES)], default=["none", "gro"],
                         help="defenses to run; defaults to the None/GRO comparison")
     parser.add_argument("--attacks", nargs="+", choices=["random", "dfme", "become"],
                         default=["dfme"], help="attacks to run; defaults to DFME only")
+    parser.add_argument("--restart-incomplete-attacks", action="store_true",
+                        help="archive partial attack artifacts and start incomplete cells again")
     args = parser.parse_args()
     os.chdir(ROOT)
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -103,25 +122,24 @@ def main() -> None:
                 if checkpoint.exists():
                     training.append("--resume")
                 run_logged(training, logs / f"console-teacher-{defense}.log")
-            if defense not in defenses:
-                continue
-            for attack in attacks:
+        archive = args.archive_root / Path(filename).parent.name / Path(filename).stem
+        for attack in attacks:
+            for defense in defenses:
                 result = root / "results" / f"{defense}_{attack}.json"
                 if complete_result(result, config, defense, attack):
                     print(f"reuse completed cell: {result}", flush=True)
                     continue
+                if args.restart_incomplete_attacks:
+                    archive_interrupted_cell(root, defense, attack)
                 run_logged(command + ["run-attack", *common, "--defense", defense, "--attack", attack],
                            logs / f"console-{defense}-{attack}.log")
-        archive = ROOT / "result" / Path(filename).parent.name / Path(filename).stem
-        publish(ROOT / filename, archive.parent / "SUMMARY.md", archive,
-                defenses=defenses, attacks=attacks)
-        if "surrogate_validation" in config:
-            for defense in defenses:
-                for attack in attacks:
-                    if attack in {"random", "dfme"}:
-                        log = logs / f"student_{defense}_{attack}.jsonl"
-                        if log.is_file():
-                            write_training_plot(log, archive / f"{defense}_{attack}_training.svg")
+            publish(ROOT / filename, archive.parent / "SUMMARY.md", archive,
+                    defenses=defenses, attacks=[attack])
+            if "surrogate_validation" in config and attack in {"random", "dfme"}:
+                for defense in defenses:
+                    log = logs / f"student_{defense}_{attack}.jsonl"
+                    if log.is_file():
+                        write_training_plot(log, archive / f"{defense}_{attack}_training.svg")
 
 
 if __name__ == "__main__":

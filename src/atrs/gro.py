@@ -1,7 +1,7 @@
-"""GRO training step, adapted to a causal SASRec teacher.
+"""GRO training step for the ATRS sequential backbones.
 
 Paper: Zhang et al., WSDM 2024, Eq. 4-6. GRO's published experiments use
-BERT4Rec, so this SASRec application is a backbone transfer, not a native run.
+BERT4Rec. ATRS evaluates the training step with SASRec and NARM backbones.
 """
 from __future__ import annotations
 

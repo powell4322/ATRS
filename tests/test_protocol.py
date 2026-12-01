@@ -14,7 +14,7 @@ from atrs.cli import _save_queries
 from atrs.data import Split, load_split
 from atrs.evaluation import evaluate, synthetic_ranking_at_10
 from atrs.learning_progress import LearningProgressProbe
-from atrs.model import SASRec
+from atrs.model import NARM, SASRec
 from atrs.training import SASWindows, source_optimizer
 
 
@@ -49,6 +49,32 @@ def test_split_and_training_do_not_include_holdouts(tmp_path):
     tokens, positive, negatives = windows[0]
     assert 4 not in positive and 5 not in positive
     assert all(item == 0 or item not in {1, 2, 3} for item in negatives.tolist())
+
+
+def test_narm_sampled_prefix_and_left_padding(tmp_path):
+    source = tmp_path / "data.txt"
+    source.write_text("1 1\n1 2\n1 3\n1 4\n1 5\n", encoding="utf-8")
+    split = load_split(source)
+    windows = SASWindows(split, max_len=4, single_target=True)
+    supervised = set()
+    for epoch in range(10):
+        windows.epoch = epoch
+        tokens, positive, negative = windows[0]
+        visible = tokens[tokens.ne(0)].tolist()
+        assert visible == split.train[1][:len(visible)]
+        assert positive.tolist() == [split.train[1][len(visible)]]
+        assert negative.item() not in split.train[1]
+        supervised.add(positive.item())
+    assert supervised == {2, 3}
+
+    model = NARM(split.n_items, max_len=4, hidden=8, dropout=0).eval()
+    with torch.no_grad():
+        scores = model.next_scores(torch.tensor([[0, 0, 1, 2], [0, 0, 0, 1]]))
+        torch.testing.assert_close(scores[0], model.next_scores(torch.tensor([[1, 2]]))[0])
+        torch.testing.assert_close(scores[1], model.next_scores(torch.tensor([[1]]))[0])
+    loss = model.bce_loss(tokens[None], positive[None], negative[None])
+    loss.backward()
+    assert torch.isfinite(loss) and model.gru.weight_ih_l0.grad.abs().sum() > 0
 
 
 def test_oracle_returns_only_ranked_ids_and_counts_cached_prefixes():

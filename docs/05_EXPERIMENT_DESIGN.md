@@ -7,7 +7,7 @@
 | 维度 | 设置 |
 | --- | --- |
 | 数据 | ML-1M、Beauty、Steam |
-| 模型 | SASRec、BERT4Rec |
+| 模型 | SASRec、NARM 已接入，BERT4Rec 待扩展 |
 | 模型关系 | Identical Model Architecture，同一个 cell 的 Target 与 Surrogate 使用相同架构和容量 |
 | 威胁模型 | Data-free Ranking-only Black-box |
 | 攻击 | Random、DFME、BECOME |
@@ -18,19 +18,25 @@
 | Agreement 参照 | 同一 seed 的原始未保护 clean Target |
 | 随机性 | 当前探索仅 seed 42；方案完成后再考虑 42、43、44 多种子复测 |
 
-首批执行 ML-1M + SASRec。NARM、Sim4Rec 和异构提取为可选扩展。Reverse、Random Shuffle 与 continued-clean 的旧控制不进入主矩阵。攻击策略作为各自独立的防御压力测试，逐个比较同一攻击在 None、GRO、Ours 下的表现。
+首批执行 ML-1M + SASRec，第二个骨干为 ML-1M + NARM，均用 seed 42。Sim4Rec 和异构提取留待扩展。Reverse、Random Shuffle 与 continued-clean 的旧控制保留在历史实验中。攻击策略作为各自独立的防御压力测试，逐个比较同一攻击在 None、GRO、Ours 下的表现。
 
 ## 正式矩阵和当前可运行部分
 
-当前执行 ML-1M + SASRec，seed 42。一次完成 GRO 下的 Random、DFME 和 BECOME，后续按 [近期研究计划](07_RESEARCH_PLAN.md) 补齐机制对照。其他数据、模型和种子按观察到的现象逐步扩展。
+ML-1M + SASRec、seed 42 已完成 None/GRO 下的 Random、DFME 和 BECOME，以及 DFME 的三组随机替换位置对照。A 首轮沿用 `split` 的替换位置和预算，已接入正式 A × DFME。防御方内部代理的预热查询独立记账。[近期研究计划](07_RESEARCH_PLAN.md)
 
 | Attack | None | GRO | Ours |
 | --- | --- | --- | --- |
 | Random | 正式入口已实现 | 正式入口已实现 | 方法与入口 TBD |
-| DFME | 正式入口已实现 | 正式入口已实现 | 方法与入口 TBD |
+| DFME | 正式入口已实现 | 正式入口已实现 | A、B、A+B 已接入同一 10 项编辑预算的正式入口 |
 | BECOME | 论文参数与已记录源码冲突的重建入口 | 同一攻击配置 | 方法与入口 TBD |
 
-同一攻击下的 GRO 和 None 配对才能量化防御变化。只有 GRO 时，可以先观察受保护模型的实际推荐效用和代理指标。Clean 教师仍作为 GRO 的共同起点和 Agreement 参照。
+用同一攻击下的 GRO 和 None 配对量化防御变化，并同时报告教师的实际推荐效用与代理指标。Clean 教师作为 GRO 的共同起点和主 Agreement 参照。
+
+### NARM 的 GRO 迁移实验
+
+NARM 用单层 GRU 表示前缀，通过全局末状态、局部注意力和双线性物品打分预测下一项。在 ATRS 的滑窗训练中，每窗每轮抽取一个前缀，用真实下一项和负样本做 BCE。隐藏宽度 64，窗口上限 200，embedding dropout 0.25。这里迁移的是 NARM 架构和 GRO 训练步骤，训练设置与原 NARM 会话推荐基准有差别。[NARM 原论文](https://arxiv.org/abs/1711.04725) · [正式配置](../configs/gro_narm_100/ml1m_narm_seed42.json)
+
+先由头训练 NARM Clean，再从其 best 权重做 GRO 微调，两阶段各最多 1,000 轮，用 valid NDCG@10 连续 30 轮无提升早停。两位教师和所有内外部代理均采用 NARM。随后依次跑 Random、DFME、BECOME，每种方法在 None 和 GRO 上使用同配置。Random 和 DFME 各 100 轮，每 20 轮按合成验证选 best，BECOME 沿用 190 轮分阶段日程。采用历史 `unified-defense-v1` 的全物品评测，Agr@10 统一对 NARM Clean。每完成一对就归档其指标，三对齐全后生成完整包。[正式入口](../scripts/run_narm_gro.sh)
 
 ## 数据和训练权限
 
@@ -41,6 +47,8 @@
 防御方内部 Student 与攻击 Surrogate 独立初始化。A 的 train-only 参考数据只属于防御端。历史 T1/T5 的真实 valid 分析属于机制诊断，产物带诊断标记，不能回流正式攻击的配置选择。
 
 ## Full Ranking 候选和指标
+
+`display_utility_v1` 单独评测教师实际展示。接口按完整请求历史屏蔽物品，再按分数生成 Clean Top-200，教师输入仍按模型长度截断。四组共享展示口径，编辑条件各改十项并保持有序前十。评测在返回列表上计算 Recall@10、NDCG@10 和 NDCG@50，不把重复的留出目标放回候选。尾部约束以匹配的随机 `split` 候选代价为上限，A、B 分数先在原八个候选中分别归一化，再从可行候选中选择。[展示研究设计](11_DISPLAY_STUDIES.md)
 
 候选宇宙为物品 ID 1..N，0 为 padding。BERT4Rec 的 mask ID 为 N+1，须在实现时排除。用完整训练历史加 valid 项预测 test，先标记历史物品为不可推荐，再恢复重复的真实目标。比较模型使用同一候选 mask，分数降序，平分按 item ID 升序。Source API 的合成序列生成保留历史重复候选，其差异不用于改变两种攻击的生成逻辑。
 
@@ -132,7 +140,7 @@ BECOME 未明确 warmup。其 §5.1.5 给出 rho_init=0.1、N=8、Gamma=0.5、al
 | Teacher patience | 30 | 现有 ATRS 配置，论文与官方训练循环未给相同 early stopping |
 | GRO 追加 epochs | 最多 1000，patience=30 | 原论文继续训练至收敛，1000 为本项目上限 |
 | GRO 追加训练 scheduler / warmup | constant / 0 | 现有 ATRS 追加训练行为，在正式 JSON 单独显式记录 |
-| Random / DFME Surrogate epochs | 400 | 当前运行预算。历史 gro_first 配置为 1000 轮 |
+| Random / DFME Surrogate epochs | 100 | 采用 `gro_100` 和 `gro_narm_100` 的预算。历史 `gro_400` 与 `gro_first` 分别为 400 轮和 1,000 轮 |
 | Surrogate checkpoint | gro_400 用 400 轮末权重，gro_100 用 100 轮内五个验证点中的最佳权重 | 真实 test 在选定权重后用于最终评价 |
 | GRO rank/negative/swap margin | 0.5/0.5/0.5 | 现有 ATRS，GRO 原始超参数精确对应 TBD |
 | GRO swap_weight | 0.01 | 现有 ATRS，保持可追溯工程选择 |

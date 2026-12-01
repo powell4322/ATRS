@@ -57,3 +57,5 @@
 评分入口接收已有的冻结快照。pair、joint 使用第 80、100 轮和同一合成验证规则选出的 best，factorial 使用固定更新点。清单模板标出每组的训练行数、有效前缀数、逻辑查询数、初始化及有序前缀的 SHA-256、各快照路径、SHA-256、实际 epoch/steps 和完整的合成验证检查点分数。文件路径相对于清单。快照内 metadata 记录 display_protocol（或 protocol）、study_arm、data_sha256、teacher_sha256、training_steps，另含模型配置、权重和 epoch。固定轮与 best 相同时引用同一个归档文件。正式四组或四格的生成与训练不属于该只读程序。使用真实运行记录填写清单，不能把旧协议权重改名补位。
 
 正式配对由训练入口在 `runs/display_pair_v1/` 写出 `pair_manifest.json` 和每组的进度日志、查询归档及快照。[矩池云入口](../scripts/run_display_pair.sh)校验资产后运行配对、评分并出包。触发时，四格在 `runs/display_factorial_v1/` 生成独立的清单、指标和归档。四格的 M11 权重在四格完整包内，原始查询记录在对应的配对完整包。已有旧入口的配对结果可通过 `--followup-only COMPLETED_PAIR_DIR` 接着运行。小规模冒烟另写 `smoke_manifest.json`，供检查真实短程快照。
+
+[合并过夜入口](../scripts/run_overnight.sh)在展示阶段之后启动 NARM 的 None/GRO 六格基线。NARM 使用独立的教师、运行目录和历史 GRO 评测口径。展示四格的触发条件只影响四格，一个阶段出错时记录退出状态，NARM 阶段仍可独立执行。[NARM 实验设计](05_EXPERIMENT_DESIGN.md#narm-的-gro-迁移实验)

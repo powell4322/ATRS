@@ -1,8 +1,7 @@
-"""Causal SASRec matching the DFME/BECOME source model structure.
+"""Backbones for the ranked-ID experiments.
 
-This is a fresh implementation of the two-block, two-head SASRec used by the
-reference extraction code: tied item scores, length-relative positions,
-causal attention, residual norms, 1x1 feed-forward layers, BCE training.
+SASRec follows the causal DFME/BECOME source structure. NARM uses the
+GRU, global state, local attention and bilinear scores of Li et al. (2017).
 """
 from __future__ import annotations
 
@@ -127,3 +126,51 @@ class SASRec(nn.Module):
                 "hidden": self.hidden, "layers": len(self.blocks),
                 "heads": self.heads, "dropout": self.dropout_rate,
                 "attention_dropout": self.attention_dropout_rate}
+
+
+class NARM(nn.Module):
+    def __init__(self, n_items: int, max_len: int = 200, hidden: int = 64, dropout: float = 0.25):
+        super().__init__()
+        self.n_items = n_items
+        self.max_len = max_len
+        self.hidden = hidden
+        self.dropout_rate = dropout
+        self.item = nn.Embedding(n_items + 1, hidden, padding_idx=0)
+        self.dropout = nn.Dropout(dropout)
+        self.gru = nn.GRU(hidden, hidden, batch_first=True)
+        self.key = nn.Linear(hidden, hidden, bias=False)
+        self.query = nn.Linear(hidden, hidden, bias=False)
+        self.attention = nn.Linear(hidden, 1, bias=False)
+        self.session = nn.Linear(2 * hidden, hidden, bias=False)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        if tokens.ndim != 2 or not 1 <= tokens.size(1) <= self.max_len:
+            raise ValueError("tokens must have shape [batch, 1 <= length <= max_len]")
+        lengths = tokens.ne(0).sum(1)
+        if lengths.eq(0).any():
+            raise ValueError("every sequence must contain at least one item")
+        # Move the left padding past the valid items so the GRU starts at the first item.
+        positions = torch.arange(tokens.size(1), device=tokens.device)
+        start = tokens.size(1) - lengths
+        indices = (start[:, None] + positions) % tokens.size(1)
+        states, _ = self.gru(self.dropout(self.item(tokens.gather(1, indices))))
+        global_state = states[torch.arange(tokens.size(0), device=tokens.device), lengths - 1]
+        weights = self.attention(torch.sigmoid(self.key(states) + self.query(global_state).unsqueeze(1)))
+        weights = weights.masked_fill(positions[None, :, None] >= lengths[:, None, None], 0)
+        local_state = (weights * states).sum(1)
+        return self.session(torch.cat((global_state, local_state), dim=-1)) @ self.item.weight.T
+
+    def next_scores(self, tokens: torch.Tensor) -> torch.Tensor:
+        return self(tokens)
+
+    def bce_loss(self, tokens: torch.Tensor, positives: torch.Tensor, negatives: torch.Tensor) -> torch.Tensor:
+        # NARM represents the whole visible prefix to predict one next item.
+        examples = torch.stack((positives[:, -1], negatives[:, -1]), dim=1)
+        scores = self.next_scores(tokens).gather(1, examples)
+        targets = torch.zeros_like(scores)
+        targets[:, 0] = 1
+        return F.binary_cross_entropy_with_logits(scores, targets)
+
+    def config(self) -> dict:
+        return {"n_items": self.n_items, "max_len": self.max_len,
+                "hidden": self.hidden, "dropout": self.dropout_rate}

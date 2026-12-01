@@ -60,11 +60,12 @@ def linear_warmup_decay(optimizer, *, warmup_steps: int, total_steps: int):
 class SASWindows(Dataset):
     """Train-only sliding windows; held-out interactions never enter sampling."""
     def __init__(self, split: Split, *, max_len: int, seed: int = 42,
-                 sliding_fraction: float = 0.5):
+                 sliding_fraction: float = 0.5, single_target: bool = False):
         self.n_items = split.n_items
         self.max_len = max_len
         self.seed = seed
         self.epoch = 0
+        self.single_target = single_target
         self.rows: list[tuple[int, list[int]]] = []
         step = max(1, int(max_len * sliding_fraction))
         for user in split.users:
@@ -83,9 +84,14 @@ class SASWindows(Dataset):
 
     def __getitem__(self, index: int):
         user, sequence = self.rows[index]
-        tokens = left_pad(sequence[:-1], self.max_len)
-        positives = left_pad(sequence[1:], self.max_len)
         rng = random.Random(self.seed + self.epoch * 1_000_003 + index)
+        if self.single_target:
+            target = rng.randrange(1, len(sequence))
+            tokens = left_pad(sequence[:target], self.max_len)
+            positives = [sequence[target]]
+        else:
+            tokens = left_pad(sequence[:-1], self.max_len)
+            positives = left_pad(sequence[1:], self.max_len)
         if len(self.seen_train[user]) >= self.n_items:
             raise ValueError(f"user {user} has interacted with every item")
         negatives = []

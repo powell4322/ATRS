@@ -20,7 +20,7 @@ from .attacks import distill_epoch, generate_become, generate_dfme, generate_ran
 from .data import load_split
 from .evaluation import evaluate, synthetic_ranking_at_10
 from .gro import gro_step
-from .model import SASRec
+from .model import NARM, SASRec
 from .training import (SASWindows, append_jsonl, git_commit, load_checkpoint,
                        linear_warmup_decay, print_epoch_progress, save_checkpoint,
                        set_seed, source_optimizer)
@@ -32,8 +32,8 @@ RANK_EDIT_DEFENSES = {"random-tail", *LEARNED_EDIT_DEFENSES}
 
 def _configuration(path: str) -> dict:
     config = json.loads(Path(path).read_text(encoding="utf-8"))
-    if config["dataset"] != "ml-1m" or config["backbone"] != "sasrec":
-        raise ValueError("the current runnable model/data entry supports ML-1M + SASRec")
+    if config["dataset"] != "ml-1m" or config["backbone"] not in {"sasrec", "narm"}:
+        raise ValueError("the current runnable model/data entry supports ML-1M with SASRec or NARM")
     if config.get("protocol") == "unified-defense-v1":
         if (config["api"]["topk"] != 100 or config["evaluation"]["mode"] != "full"
                 or config["evaluation"]["agreement_reference"] != "clean"
@@ -60,6 +60,8 @@ def _configuration(path: str) -> dict:
             raise ValueError("random-tail requires the formal protocol and an existing Clean teacher")
         RandomTailEdit(k=config["api"]["topk"], **config["random_tail_edit"])
     if "learning_progress" in config:
+        if config["backbone"] != "sasrec":
+            raise ValueError("learning_progress currently uses a SASRec defender proxy")
         policy = config["learning_progress"]
         minimum = {"candidates": 2, "warmup_sequences": 1, "warmup_length": 2, "warmup_epochs": 1,
                    "reference_rows": 1, "reference_length": 2}
@@ -101,8 +103,9 @@ def _configured_split(config: dict):
     return split
 
 
-def _model(config: dict, n_items: int) -> SASRec:
-    return SASRec(n_items=n_items, **config["model"])
+def _model(config: dict, n_items: int) -> SASRec | NARM:
+    model = {"sasrec": SASRec, "narm": NARM}[config["backbone"]]
+    return model(n_items=n_items, **config["model"])
 
 
 def _checkpoint_path(root: Path, defense: str, *, best: bool = False) -> Path:
@@ -186,7 +189,8 @@ def _fit_teacher(config: dict, split, defense: str, run_root: Path,
         model.load_state_dict(clean_state["model"])
         set_seed(seed)
     windows = SASWindows(split, max_len=model.max_len, seed=seed,
-                         sliding_fraction=settings["sliding_fraction"])
+                         sliding_fraction=settings["sliding_fraction"],
+                         single_target=config["backbone"] == "narm")
     if not windows:
         raise ValueError("dataset has no training windows")
     count_epochs = epochs_override if epochs_override is not None else (
@@ -533,7 +537,9 @@ def _run_attack(config: dict, split, defense: str, attack: str,
         result["synthetic_validation"] = validation_summary
     path = run_root / "results" / f"{defense}_{attack}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    pending = path.with_suffix(".json.tmp")
+    pending.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    pending.replace(path)
     print(
         f"{defense}/{attack} complete | Target R@10={teacher_metrics['recall@10']:.5f} "
         f"NDCG@10={teacher_metrics['ndcg@10']:.5f} | Surrogate R@10={student_metrics['recall@10']:.5f} "
