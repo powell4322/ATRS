@@ -40,6 +40,33 @@ def checked_metric(result: dict, section: str, name: str) -> float:
     return float(value)
 
 
+def publish_display_comparison(output: Path, report: dict) -> None:
+    """Validate and export the display-only experiment independently of legacy runs."""
+    users = report["test_users"]
+    methods = report["methods"]
+    if list(methods) != ["clean", "random_split", "a_plus_b", "constrained_a_plus_b"]:
+        raise ValueError("incomplete display comparison")
+    lines = ["# 展示接口效用对照", "", f"同一批 {users:,} 名测试用户，先过滤历史再编辑。", "",
+             "| 方法 | Recall@10 | NDCG@10 | NDCG@50 | 有序前十与 Clean 一致 | 编辑项数 |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for name, method in methods.items():
+        audit = method["audit"]
+        edits = 0 if name == "clean" else 10
+        if (method["metrics"]["users"] != users or audit["ordered_top10_matches_clean"] != users
+                or audit["legality_checked"] != users or audit["edit_histogram"] != {str(edits): users}):
+            raise ValueError(f"{name}: display invariants failed")
+        recall, n10, n50 = (checked_metric(method, "metrics", key)
+                            for key in ("recall@10", "ndcg@10", "ndcg@50"))
+        if not n10 <= min(recall, n50):
+            raise ValueError(f"{name}: inconsistent display metrics")
+        lines.append(f"| {name} | {recall:.6f} | {n10:.6f} | {n50:.6f} | {users}/{users} | {edits} |")
+    output.mkdir(parents=True, exist_ok=True)
+    temporary = output / "result.json.tmp"
+    temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(output / "result.json")
+    (output / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def load_complete_matrix(config: dict, config_hash: str, run_root: Path, *,
                          defenses=None, attacks=None) -> list[tuple[Path, dict]]:
     paths = [(run_root / "results" / f"{defense}_{attack}.json", defense, attack)

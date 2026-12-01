@@ -39,6 +39,25 @@ def joint_objectives(current, future, weight):
     return weight * normalize(current) + (1 - weight) * normalize(future)
 
 
+def tail_relevance_costs(pool_ids, pool_scores, candidate_ids, n_items):
+    """Discounted score loss at edited positions relative to the eligible Clean list."""
+    scores = pool_scores.to(dtype=torch.float64)
+    k = candidate_ids.size(2)
+    lookup = scores.new_zeros((scores.size(0), n_items + 1)).scatter_(1, pool_ids, scores)
+    candidate_scores = lookup.gather(1, candidate_ids.flatten(1)).reshape_as(candidate_ids)
+    changed = candidate_ids.ne(pool_ids[:, None, :k])
+    discounts = torch.arange(2, k + 2, dtype=scores.dtype, device=scores.device).log2()
+    span = scores[:, 0] - scores[:, -1]
+    loss = ((scores[:, None, :k] - candidate_scores) * changed / discounts).sum(dim=2)
+    mean = loss / changed.sum(dim=2).clamp_min(1)
+    return torch.where(span[:, None] > 0, mean / torch.where(span[:, None] > 0, span[:, None], 1.), 0.)
+
+
+def choose_admissible(objectives, costs):
+    admitted = costs.le(costs[:, :1])
+    return objectives.masked_fill(~admitted, -torch.inf).argmax(dim=1), admitted
+
+
 class LearningProgressEditor:
     def __init__(self, student, reference, *, k: int, edit: dict, candidates: int,
                  margin_rank: float, margin_neg: float):
@@ -63,6 +82,8 @@ class LearningProgressEditor:
         self.mode = "a"
         self.query_values = None
         self.joint_weight = None
+        self.tail_cost_constraint = False
+        self.tail_audit = Counter()
 
     def _negatives(self, context, candidates):
         rng = random.Random(f"{self.seed}:{context}:a-negatives")
@@ -89,6 +110,10 @@ class LearningProgressEditor:
 
     @torch.no_grad()
     def edit_batch(self, contexts, rankings):
+        return self.edit_scored_batch(contexts, rankings, None)
+
+    @torch.no_grad()
+    def edit_scored_batch(self, contexts, rankings, pool_scores):
         started = time.perf_counter()
         lists = [[editor(context, ranking) for editor in self.editors]
                  for context, ranking in zip(contexts, rankings)]
@@ -106,7 +131,23 @@ class LearningProgressEditor:
         # torch.max picks candidate zero, the matched random control, on an exact tie.
         if not torch.isfinite(objectives).all().item():
             raise RuntimeError(f"Scheme {self.mode} produced a non-finite selection score")
-        chosen = objectives.argmax(dim=1).tolist()
+        if self.tail_cost_constraint:
+            if pool_scores is None or not torch.isfinite(pool_scores).all().item():
+                raise ValueError("constrained editing requires finite defender scores for the eligible pool")
+            pool_ids = torch.tensor(rankings, device=self.device)
+            costs = tail_relevance_costs(pool_ids, pool_scores, ids, self.student.n_items)
+            indices, admitted = choose_admissible(objectives, costs)
+            # Use double precision for strict improvements in the replay audit.
+            values = self.query_values.to(torch.float64)
+            delta = (values[pool_ids[:, None, :self.k]] - values[ids]).sum(dim=2) / self.k
+            improved = (costs < costs[:, :1]) & (delta > delta[:, :1])
+            selected_costs = costs.gather(1, indices[:, None]).squeeze(1)
+            self.tail_audit.update({"requests": costs.size(0), "admitted": int(admitted.sum()),
+                                    "strictly_lower_cost_and_higher_B": int(improved.any(dim=1).sum()),
+                                    "selected_cost_violations": int((selected_costs > costs[:, 0]).sum())})
+            chosen = indices.tolist()
+        else:
+            chosen = objectives.argmax(dim=1).tolist()
         self.selected.update(chosen)
         self.seconds += time.perf_counter() - started
         return [candidates[index] for candidates, index in zip(lists, chosen)]

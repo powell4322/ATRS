@@ -1,0 +1,141 @@
+{
+  "dataset": "ml-1m",
+  "backbone": "sasrec",
+  "seed": 42,
+  "analysis_date": "2026-12-01",
+  "device": "cpu",
+  "inputs": {
+    "data": "data/ml-1m.txt",
+    "data_sha256": "b725f3acb3986fe3130bffd1e77a74d182a1f51799567a236dbd60270f95b0a2",
+    "clean_teacher": "runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt",
+    "clean_teacher_sha256": "4d61eaee20323dd29881eaf8d7e4660c62be2aa4a58e9b74d28c23b73ac07ece",
+    "gro_teacher": "runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_gro_best.pt",
+    "gro_teacher_sha256": "1fe5747f2158bb5f2d909ef9d47ae963d063b61821b29d23cb9692d56eb8d18f",
+    "random_edit_configs": "result/random_tail_bands_{early,late,split}/ml1m_sasrec_seed42/config.json",
+    "b_values": "result/b_dfme_100/ml1m_sasrec_seed42/b_dfme.json#learning_progress.query_value",
+    "code_modules": [
+      "src/atrs/data.py",
+      "src/atrs/model.py",
+      "src/atrs/api.py",
+      "src/atrs/evaluation.py",
+      "src/atrs/learning_progress.py"
+    ]
+  },
+  "test_replay": {
+    "protocol": "All 6040 test users. Clean and GRO are masked full-rank, descending score, stable item-ID tie-break. Legacy display head filters the returned 100 IDs by test prefix, then takes up to 10. Ordered and set differences for early/late/split compare to the legacy clean display. The legacy split-pool feasibility histogram compares all eight candidates to the full eligible clean Top-10.",
+    "after_filter_protocol": "Rank the eligible items using the serving history, then apply the unmodified split editor to the eligible Top-200. Full-ranking test permits repeated targets, but the observed count of repeated held-out targets was zero. No held-out label used to construct this list.",
+    "b_coverage_protocol": "Occurrences of the 10 removed and 10 added items for each of eight legacy split candidates on each of 6040 real test histories. Table coverage means a positive archived item_observation_counts entry. Each side has 483200 occurrences.",
+    "users": 6040,
+    "counts": {
+      "repeat_targets": 0,
+      "clean_api_diff_ordered": 15,
+      "clean_api_lt_10": 15,
+      "teacher_common_items": 26491,
+      "teacher_same_top1": 726,
+      "early_ordered_diff_clean_api": 2938,
+      "early_set_diff_clean_api": 2938,
+      "late_ordered_diff_clean_api": 193,
+      "late_set_diff_clean_api": 193,
+      "split_ordered_diff_clean_api": 2662,
+      "split_set_diff_clean_api": 2662,
+      "split_after_filter_diff_ordered_full": 0
+    },
+    "utility": {
+      "clean": {
+        "hits": 759,
+        "recall@10": 0.12566225165562914,
+        "ndcg@10": 0.06265678969275412
+      },
+      "clean_api": {
+        "hits": 759,
+        "recall@10": 0.12566225165562914,
+        "ndcg@10": 0.06265678969275412
+      },
+      "gro": {
+        "hits": 791,
+        "recall@10": 0.13096026490066226,
+        "ndcg@10": 0.06175042471550617
+      },
+      "early": {
+        "hits": 702,
+        "recall@10": 0.1162251655629139,
+        "ndcg@10": 0.05960123626632529
+      },
+      "late": {
+        "hits": 759,
+        "recall@10": 0.12566225165562914,
+        "ndcg@10": 0.06271324239566863
+      },
+      "split": {
+        "hits": 730,
+        "recall@10": 0.12086092715231789,
+        "ndcg@10": 0.06121602033446672
+      },
+      "split_after_filter": {
+        "hits": 759,
+        "recall@10": 0.12566225165562914,
+        "ndcg@10": 0.06265678969275412
+      }
+    },
+    "teachers": {
+      "agr@10": 0.43859271523178806,
+      "agr@1": 0.12019867549668874
+    },
+    "split_pool_feasible_head_hist": {
+      "0": 2053,
+      "1": 313,
+      "2": 170,
+      "3": 143,
+      "4": 128,
+      "5": 98,
+      "6": 49,
+      "7": 13,
+      "8": 3073
+    },
+    "b_on_display_candidates": {
+      "n_changed_pairs": 483200,
+      "covered_removed": 434380,
+      "covered_inserted": 370966
+    }
+  },
+  "validation_replay": {
+    "protocol": "512 validation prefixes, drawn from sorted user IDs using random.Random(42).sample, train history only. Score the clean eligible Top-200 and apply the eight repository split editors to it. Every candidate replaces ten items, using the same two position bands. No validation or test outcome used in candidate selection.",
+    "tail_cost": "Mean over edited one-based positions r of (s_x(R_r)-s_x(L_r)) / ((s_x(R_1)-s_x(R_200))*log2(r+1)). Scores and reference ranking are from the clean teacher on that prefix.",
+    "b_score": "Sum of old minus new archived item_values over changed positions, divided by 100. Higher is the proposed protection direction. This proxy is separate from terminal surrogate metrics.",
+    "anchor_rule": "Candidate index 0 is the matched random edit. Admit candidates whose tail cost is at most candidate 0's. The diagnostic selects maximum B among those candidates, breaking ties by index. The proposed full selector also uses A and awaits evaluation.",
+    "users": 512,
+    "candidates": 4096,
+    "candidates_preserving_ordered_display_top10": 4096,
+    "legal_unique_length100": 4096,
+    "exactly_ten_edits": 4096,
+    "random_anchor": {
+      "admitted_mean": 4.482421875,
+      "admitted_count_histogram": [
+        61,
+        57,
+        76,
+        74,
+        62,
+        63,
+        44,
+        75
+      ],
+      "prefixes_with_choice": 451,
+      "strictly_lower_cost_and_higher_B_than_anchor": 354,
+      "unconstrained_best_B_retained": 294,
+      "mean_C_random_anchor": 0.07239777258749985,
+      "mean_C_best_admitted_B": 0.06946552663526484,
+      "mean_B_random_anchor": -0.002446303958905818,
+      "mean_B_best_admitted": 0.027918880536347154
+    },
+    "optional_fixed_shortlist": {
+      "rule": "Four of eight candidates, ascending tail cost, index tie-break.",
+      "unconstrained_best_B_retained": 264,
+      "nonconstant_B_in_shortlist": 512,
+      "mean_C_best_B_of_eight": 0.07202452171282936,
+      "mean_C_best_B_of_four": 0.06917805930080795,
+      "mean_B_best_of_eight": 0.04134270646526065,
+      "mean_B_best_of_four": 0.0307173470882205
+    }
+  }
+}

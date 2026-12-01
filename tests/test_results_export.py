@@ -11,6 +11,20 @@ export_results = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(export_results)
 
 
+def test_display_export_requires_and_preserves_ndcg50(tmp_path):
+    results = {name: {"metrics": {"users": 1, "recall@10": .3, "ndcg@10": .2, "ndcg@50": .4},
+                      "audit": {"ordered_top10_matches_clean": 1, "legality_checked": 1,
+                                "edit_histogram": {"0" if name == "clean" else "10": 1}}}
+               for name in ("clean", "random_split", "a_plus_b", "constrained_a_plus_b")}
+    report = {"test_users": 1, "methods": results}
+    export_results.publish_display_comparison(tmp_path, report)
+    assert json.loads((tmp_path / "result.json").read_text(encoding="utf-8")) == report
+    assert "NDCG@50" in (tmp_path / "SUMMARY.md").read_text(encoding="utf-8")
+    del results["clean"]["metrics"]["ndcg@50"]
+    with pytest.raises(KeyError, match="ndcg@50"):
+        export_results.publish_display_comparison(tmp_path, report)
+
+
 def test_results_are_published_only_for_a_consistent_complete_matrix(tmp_path):
     config = {"dataset": "ml-1m", "backbone": "sasrec", "seed": 42,
               "expected_data_sha256": "a" * 64, "run_root": str(tmp_path / "runs"),

@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 import torch
 
-from atrs.a_defense import candidate_objectives, joint_objectives
+from atrs.a_defense import candidate_objectives, choose_admissible, joint_objectives, tail_relevance_costs
 from atrs.api import BudgetExhausted, RandomTailEdit, RankingOracle
 from atrs.attacks import Sample, generate_dfme, generate_random, pairwise_loss
 from atrs.cli import _save_queries
-from atrs.data import load_split
+from atrs.data import Split, load_split
 from atrs.evaluation import evaluate, synthetic_ranking_at_10
 from atrs.learning_progress import LearningProgressProbe
 from atrs.model import SASRec
@@ -64,6 +64,43 @@ def test_oracle_returns_only_ranked_ids_and_counts_cached_prefixes():
     with pytest.raises(BudgetExhausted):
         oracle.predict_topk([[3]])
     assert oracle.counters()["oracle_requests"] == 2
+
+
+def test_display_oracle_filters_full_history_before_sending_scores_to_editor():
+    class ScoredEditor:
+        k, pool_end = 2, 3
+
+        def edit_scored_batch(self, contexts, rankings, scores):
+            assert contexts == [(2, 1, 2, 1, 2)]
+            assert rankings == [[5, 4, 3]]
+            assert scores.tolist() == [[5., 4., 3.]]
+            return [[5, 3]]
+
+    oracle = RankingOracle(DeterministicTeacher(), k=2, editor=ScoredEditor(), exclude_history=True)
+    assert oracle.predict_topk([[6, 2, 1, 2, 1, 2], [1, 2, 3, 4, 5]]) == [[5, 3], [6]]
+
+
+def test_tail_constraint_rejects_more_costly_candidate_and_handles_flat_range():
+    ids = torch.tensor([[1, 2, 3, 4, 5], [1, 2, 3, 4, 5]])
+    scores = torch.tensor([[5., 4., 3., 2., 1.], [3., 3., 3., 3., 3.]])
+    candidates = torch.tensor([[[1, 2, 4], [1, 2, 5], [1, 2, 3]]] * 2)
+    costs = tail_relevance_costs(ids, scores, candidates, 5)
+    torch.testing.assert_close(costs, torch.tensor([[.125, .25, 0.], [0., 0., 0.]], dtype=torch.float64))
+    choice, admitted = choose_admissible(torch.tensor([[.5, .9, .6], [.5, .9, .6]]), costs)
+    assert admitted.tolist() == [[True, False, True], [True, True, True]]
+    assert choice.tolist() == [2, 1]
+
+
+def test_display_ndcg50_reads_the_returned_ranks_and_excludes_seen_targets():
+    split = Split({1: [60], 2: [55, 59]}, {1: 58, 2: 58}, {1: 20, 2: 55}, 60, "hash", "fixture", 7)
+
+    class Display:
+        def predict_topk(self, histories):
+            return [list(range(1, 51)) for _ in histories]
+
+    result = evaluate(None, split, mode="full", display=True, ranking_api=Display(), ndcg_cutoffs=(10, 50))
+    assert result["recall@10"] == result["ndcg@10"] == 0
+    assert result["ndcg@50"] == pytest.approx(1 / (2 * math.log2(21)))
 
 
 def test_uncached_queries_count_each_request_and_unique_prefixes_accumulate():

@@ -1,0 +1,224 @@
+{
+  "protocol": "display_utility_v1",
+  "dataset": "ml-1m",
+  "backbone": "sasrec",
+  "seed": 42,
+  "test_users": 6040,
+  "device": "cpu",
+  "git_commit": "ec951908eebbc5449c51c4aad16fa67708a49000",
+  "data_sha256": "b725f3acb3986fe3130bffd1e77a74d182a1f51799567a236dbd60270f95b0a2",
+  "teacher_sha256": "4d61eaee20323dd29881eaf8d7e4660c62be2aa4a58e9b74d28c23b73ac07ece",
+  "source_config_sha256": "e5061154690b15a15e08394f6df51f46f85da4db924e99d40966043b227331cf",
+  "b_result_sha256": "201f3cf2eb634cadbc6f3953f1adc796436dc2efa386e17a8095a3a05ca0dd4f",
+  "replay_sha256": "57decbb213e5a2c8de3808ceae6fbf214b86c431282ed56bdfc6ca1dccdc46af",
+  "edit": {
+    "bands": [
+      [
+        20,
+        30,
+        5
+      ],
+      [
+        50,
+        60,
+        5
+      ]
+    ],
+    "pool_end": 200,
+    "seed": 42
+  },
+  "selector": {
+    "candidates": 8,
+    "joint_a_weight": 0.5,
+    "constraint_reference": "candidate 0"
+  },
+  "defender_setup": {
+    "settings": {
+      "candidates": 8,
+      "warmup_sequences": 24,
+      "warmup_length": 24,
+      "warmup_epochs": 2,
+      "reference_rows": 16,
+      "reference_length": 50
+    },
+    "warmup_query_counts": {
+      "generated_sequences": 24,
+      "requested_prefixes": 576,
+      "unique_queried_prefixes": 576,
+      "unique_model_contexts": 576,
+      "oracle_requests": 576,
+      "model_forward_calls": 24,
+      "cache_hits": 0,
+      "retained_samples": 552,
+      "feedback_prefixes": 0,
+      "feedback_oracle_requests": 0
+    },
+    "warmup_losses": [
+      10.13394546508789,
+      9.384813117980958
+    ],
+    "reference_window_indices": [
+      8738,
+      9164,
+      21505,
+      4270,
+      10418,
+      18491,
+      5532,
+      22742,
+      2591,
+      14044,
+      27113,
+      19984,
+      35110,
+      27945,
+      10127,
+      18901
+    ],
+    "reference_loss": 4.9614949226379395,
+    "candidate_negative_sampling": "shared uniform outside candidate union, without replacement",
+    "setup_seconds": 78.02632190001896
+  },
+  "validation": {
+    "requests": 512,
+    "admitted": 2295,
+    "strictly_lower_cost_and_higher_B": 354,
+    "selected_cost_violations": 0,
+    "mean_admitted": 4.482421875,
+    "expected_mean_admitted": 4.482421875,
+    "expected_strict_improvements": 354
+  },
+  "constrained_test": {
+    "requests": 6040,
+    "admitted": 27385,
+    "strictly_lower_cost_and_higher_B": 3930,
+    "selected_cost_violations": 0
+  },
+  "methods": {
+    "clean": {
+      "metrics": {
+        "protocol": "full",
+        "fold": "test",
+        "users": 6040,
+        "recall@10": 0.12566225165562914,
+        "hr@10": 0.12566225165562914,
+        "ndcg@10": 0.06265679057070751,
+        "ndcg@50": 0.11267293971895383
+      },
+      "audit": {
+        "legality_checked": 6040,
+        "ordered_top10_matches_clean": 6040,
+        "edit_histogram": {
+          "0": 6040
+        }
+      },
+      "queries": {
+        "generated_sequences": 0,
+        "requested_prefixes": 6040,
+        "unique_queried_prefixes": 6040,
+        "unique_model_contexts": 6040,
+        "oracle_requests": 6040,
+        "model_forward_calls": 95,
+        "cache_hits": 0,
+        "retained_samples": 0,
+        "feedback_prefixes": 0,
+        "feedback_oracle_requests": 0
+      },
+      "seconds": 80.24641399999382
+    },
+    "random_split": {
+      "metrics": {
+        "protocol": "full",
+        "fold": "test",
+        "users": 6040,
+        "recall@10": 0.12566225165562914,
+        "hr@10": 0.12566225165562914,
+        "ndcg@10": 0.06265679057070751,
+        "ndcg@50": 0.10785940510547713
+      },
+      "audit": {
+        "legality_checked": 6040,
+        "ordered_top10_matches_clean": 6040,
+        "edit_histogram": {
+          "10": 6040
+        }
+      },
+      "queries": {
+        "generated_sequences": 0,
+        "requested_prefixes": 6040,
+        "unique_queried_prefixes": 6040,
+        "unique_model_contexts": 6040,
+        "oracle_requests": 6040,
+        "model_forward_calls": 95,
+        "cache_hits": 0,
+        "retained_samples": 0,
+        "feedback_prefixes": 0,
+        "feedback_oracle_requests": 0
+      },
+      "seconds": 439.1626691999845
+    },
+    "a_plus_b": {
+      "metrics": {
+        "protocol": "full",
+        "fold": "test",
+        "users": 6040,
+        "recall@10": 0.12566225165562914,
+        "hr@10": 0.12566225165562914,
+        "ndcg@10": 0.06265679057070751,
+        "ndcg@50": 0.10780069299091566
+      },
+      "audit": {
+        "legality_checked": 6040,
+        "ordered_top10_matches_clean": 6040,
+        "edit_histogram": {
+          "10": 6040
+        }
+      },
+      "queries": {
+        "generated_sequences": 0,
+        "requested_prefixes": 6040,
+        "unique_queried_prefixes": 6040,
+        "unique_model_contexts": 6040,
+        "oracle_requests": 6040,
+        "model_forward_calls": 95,
+        "cache_hits": 0,
+        "retained_samples": 0,
+        "feedback_prefixes": 0,
+        "feedback_oracle_requests": 0
+      },
+      "seconds": 405.77201770001557
+    },
+    "constrained_a_plus_b": {
+      "metrics": {
+        "protocol": "full",
+        "fold": "test",
+        "users": 6040,
+        "recall@10": 0.12566225165562914,
+        "hr@10": 0.12566225165562914,
+        "ndcg@10": 0.06265679057070751,
+        "ndcg@50": 0.10796496181298565
+      },
+      "audit": {
+        "legality_checked": 6040,
+        "ordered_top10_matches_clean": 6040,
+        "edit_histogram": {
+          "10": 6040
+        }
+      },
+      "queries": {
+        "generated_sequences": 0,
+        "requested_prefixes": 6040,
+        "unique_queried_prefixes": 6040,
+        "unique_model_contexts": 6040,
+        "oracle_requests": 6040,
+        "model_forward_calls": 95,
+        "cache_hits": 0,
+        "retained_samples": 0,
+        "feedback_prefixes": 0,
+        "feedback_oracle_requests": 0
+      },
+      "seconds": 68.79210779999266
+    }
+  },
+  "seconds": 1170.3920007999986
+}

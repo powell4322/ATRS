@@ -89,7 +89,7 @@ class RandomTailEdit:
 class RankingOracle:
     def __init__(self, model, *, k: int = 100, max_requests: int | None = None,
                  batch_size: int = 128, cache: bool = True, device: str = "cpu",
-                 editor: RankingEditor | None = None):
+                 editor: RankingEditor | None = None, exclude_history: bool = False):
         if k < 1 or k > model.n_items:
             raise ValueError("k must be in 1..n_items")
         if batch_size < 1 or (max_requests is not None and max_requests < 0):
@@ -104,12 +104,14 @@ class RankingOracle:
         self.batch_size = batch_size
         self.device = device
         self.cache = cache
+        self.exclude_history = exclude_history
         self.__editor = editor
         self.__rank_pool_size = editor.pool_end if editor is not None else k
         self.__cache: dict[tuple[int, ...], tuple[int, ...]] = {}
         self.__seen: set[tuple[int, ...]] = set()
         self.__contexts: set[tuple[int, ...]] = set()
         self.counts = QueryCounts()
+        self.edit_fallbacks = 0  # New requests with fewer eligible items than the editor's pool.
 
     def predict_topk(self, prefixes: Sequence[Sequence[int]], *,
                      feedback: bool = False) -> list[list[int]]:
@@ -128,14 +130,39 @@ class RankingOracle:
         with torch.no_grad():
             for start in range(0, len(pending), self.batch_size):
                 part = pending[start:start + self.batch_size]
-                inputs = torch.tensor([left_pad(key, self.__model.max_len) for key in part], device=self.device)
+                width = self.__model.max_len
+                if self.exclude_history:
+                    width = min(width, max(map(len, part)))
+                inputs = torch.tensor([left_pad(key, width) for key in part], device=self.device)
                 scores = self.__model.next_scores(inputs)[:, 1:]
-                # No seen-item filtering: matches the DFME/BECOME generator source.
+                if self.exclude_history:
+                    blocked = [(row, item - 1) for row, key in enumerate(part) for item in set(key)]
+                    row_indices, item_indices = zip(*blocked)
+                    scores[row_indices, item_indices] = -torch.inf
                 # Stable sorting gives a defined item-ID tie break.
-                ranked = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :self.__rank_pool_size] + 1
-                rows = ranked.tolist()
+                ranked = torch.argsort(scores, dim=-1, descending=True, stable=True)[:, :self.__rank_pool_size]
+                rows = (ranked + 1).tolist()
                 if self.__editor is not None:
-                    rows = self.__editor.edit_batch([key[-self.__model.max_len:] for key in part], rows)
+                    contexts = [key[-self.__model.max_len:] for key in part]
+                    if self.exclude_history:
+                        counts = [self.__model.n_items - len(set(key)) for key in part]
+                        editable = [i for i, count in enumerate(counts) if count >= self.__rank_pool_size]
+                        self.edit_fallbacks += len(part) - len(editable)
+                        edits = [rows[i] for i in editable]
+                        if editable:
+                            score_editor = getattr(self.__editor, "edit_scored_batch", None)
+                            if score_editor is not None:
+                                pool_scores = scores.gather(1, ranked)[editable]
+                                edited = score_editor([contexts[i] for i in editable], edits, pool_scores)
+                            else:
+                                edited = self.__editor.edit_batch([contexts[i] for i in editable], edits)
+                            for i, row in zip(editable, edited):
+                                rows[i] = row
+                        rows = [row[:min(self.k, count)] for row, count in zip(rows, counts)]
+                    else:
+                        rows = self.__editor.edit_batch(contexts, rows)
+                elif self.exclude_history:
+                    rows = [row[:self.__model.n_items - len(set(key))] for row, key in zip(rows, part)]
                 if self.cache:
                     fresh.update((key, tuple(row)) for key, row in zip(part, rows))
                 else:

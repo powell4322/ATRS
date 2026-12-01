@@ -1,0 +1,284 @@
+"""Inference-only evaluation of previously saved model snapshots on the display study."""
+import argparse
+import json
+import math
+from pathlib import Path
+
+import torch
+
+from atrs.api import RankingOracle
+from atrs.cli import _configuration, _configured_split, _identity, _load_teacher, _model
+
+
+BASE = Path("result/display_utility_v1/ml1m_sasrec_seed42/result.json")
+CONFIG = Path("result/a_plus_b_dfme_100/ml1m_sasrec_seed42/config.json")
+METHODS = ("clean", "random_split", "a_plus_b", "constrained_a_plus_b")
+ARMS = {"pair": (METHODS[1], METHODS[3]), "joint": METHODS, "factorial": ("00", "01", "10", "11")}
+METRICS = ("recall@10", "ndcg@10", "agr_clean@10")
+DISPLAY_METRICS = ("recall@10", "ndcg@10", "ndcg@50")
+
+
+def contrasts(study, values):
+    if study == "factorial":
+        a, b, c, d = (values[k] for k in ARMS[study])
+        return {"trajectory_given_clean": c - a, "trajectory_given_protected": d - b,
+                "supervision_given_clean": b - a, "supervision_given_protected": d - c,
+                "interaction": (d - c) - (b - a)}
+    out = {"constrained_minus_random": values[METHODS[3]] - values[METHODS[1]]}
+    if study == "joint":
+        out["constrained_minus_joint"] = values[METHODS[3]] - values[METHODS[2]]
+        out["joint_minus_random"] = values[METHODS[2]] - values[METHODS[1]]
+        out["random_minus_clean"] = values[METHODS[1]] - values[METHODS[0]]
+    return out
+
+
+def expected_snapshots(study):
+    return ("fixed",) if study == "factorial" else ("80", "100", "best")
+
+
+def template(study, display):
+    cells = {}
+    for arm in ARMS[study]:
+        cell = {"rows": None, "effective_prefixes": None, "logical_queries": None,
+                "initial_state_sha256": None, "trajectory_sha256": None,
+                "snapshots": {tag: {"file": f"{arm}/{tag}.pt", "sha256": None, "epoch": None, "steps": None}
+                              for tag in expected_snapshots(study)}}
+        if study != "factorial":
+            cell["validation_ndcg_by_epoch"] = {}
+        cells[arm] = cell
+    return {"study": study, "protocol": display["protocol"], "data_sha256": display["data_sha256"],
+            "teacher_sha256": display["teacher_sha256"], "seed": display["seed"],
+            "protected_policy": "constrained_a_plus_b", "cells": cells}
+
+
+def digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def check_display_readings(readings, display):
+    if set(readings) != {"clean", *ARMS["pair"]}:
+        raise ValueError("requires Clean and both paired teacher display readings")
+    for arm, row in readings.items():
+        metrics = row["metrics"]
+        if (metrics["users"] != display["test_users"] or
+                row["ordered_top10_matches_clean"] != display["test_users"] or
+                any(f"{metrics[k]:.6f}" != f"{display['methods'][arm]['metrics'][k]:.6f}"
+                    for k in DISPLAY_METRICS)):
+            raise ValueError(f"teacher display disagrees with the frozen evaluation for {arm}: {metrics}")
+
+
+def verify(manifest, base, display):
+    study = manifest["study"]
+    expected = template(study, display)
+    if any(manifest.get(k) != v for k, v in expected.items() if k != "cells"):
+        raise ValueError("manifest disagrees with the frozen display protocol")
+    if "mode" in manifest and manifest["mode"] != "formal":
+        raise ValueError("the scorer requires formal snapshots")
+    formal_pair = study == "pair" and manifest.get("mode") == "formal"
+    if formal_pair or "display_readings" in manifest:
+        check_display_readings(manifest["display_readings"], display)
+    cells = manifest["cells"]
+    headers = {}
+    if set(cells) != set(ARMS[study]):
+        raise ValueError("incorrect study cells")
+    for name, cell in cells.items():
+        for field in ("rows", "effective_prefixes", "logical_queries"):
+            if type(cell.get(field)) is not int or cell[field] < 1:
+                raise ValueError(f"{name} requires observed {field}")
+        for field in ("initial_state_sha256", "trajectory_sha256"):
+            if not digest(cell.get(field)):
+                raise ValueError(f"{name} requires {field}")
+        snaps = cell["snapshots"]
+        if set(snaps) != set(expected_snapshots(study)):
+            raise ValueError(f"incomplete snapshots for {name}")
+        if study != "factorial":
+            curve = {int(k): v for k, v in cell["validation_ndcg_by_epoch"].items()}
+            if (not curve or any(not 1 <= e <= 100 or not math.isfinite(v) or not 0 <= v <= 1
+                                 for e, v in curve.items())):
+                raise ValueError(f"invalid synthetic validation observations for {name}")
+            best = max(sorted(curve), key=curve.get)
+            if snaps["best"]["epoch"] != best:
+                raise ValueError(f"best snapshot differs from earliest validation maximum for {name}")
+            for fixed in ("80", "100"):
+                if best == int(fixed) and snaps[fixed] != snaps["best"]:
+                    raise ValueError(f"best and fixed epoch {fixed} require the same snapshot for {name}")
+        for tag, snap in snaps.items():
+            if (type(snap["epoch"]) is not int or snap["epoch"] < 1 or
+                    type(snap["steps"]) is not int or snap["steps"] < 1 or
+                    (tag.isdigit() and snap["epoch"] != int(tag))):
+                raise ValueError(f"wrong epoch or step count for {name}/{tag}")
+            path = base / snap["file"]
+            if not path.is_file() or not digest(snap["sha256"]) or _identity(path) != snap["sha256"]:
+                raise ValueError(f"missing snapshot or SHA-256 mismatch: {path}")
+            key = snap["sha256"]
+            if key not in headers:
+                saved = torch.load(path, map_location="cpu", weights_only=True)
+                headers[key] = saved["epoch"], saved["metadata"]
+            epoch, meta = headers[key]
+            if (epoch != snap["epoch"] or meta.get("training_steps") != snap["steps"]
+                    or meta.get("display_protocol", meta.get("protocol")) != display["protocol"]
+                    or meta.get("data_sha256") != display["data_sha256"]
+                    or meta.get("teacher_sha256") != display["teacher_sha256"]
+                    or meta.get("study_arm") != name):
+                raise ValueError(f"snapshot metadata differs from {name}/{tag}")
+            if formal_pair and (
+                    meta.get("study_mode") != "formal" or meta.get("seed") != display["seed"] or
+                    snap["steps"] != epoch * cell["updates_per_epoch"] or
+                    meta.get("synthetic_ndcg@10") != curve[epoch] or
+                    any(meta.get(field) != cell[field] for field in (
+                        "rows", "effective_prefixes", "logical_queries", "trajectory_sha256",
+                        "initial_state_sha256", "updates_per_epoch"))):
+                raise ValueError(f"formal provenance differs from {name}/{tag}")
+    for field in ("rows", "effective_prefixes", "logical_queries", "initial_state_sha256"):
+        if len({c[field] for c in cells.values()}) != 1:
+            raise ValueError(f"unmatched {field}")
+    for tag in expected_snapshots(study):
+        if tag != "best" and len({(c["snapshots"][tag]["steps"], c["snapshots"][tag]["epoch"])
+                                  for c in cells.values()}) != 1:
+            raise ValueError(f"unmatched updates at {tag}")
+    if study == "factorial":
+        for left, right in (("00", "01"), ("10", "11")):
+            if cells[left]["trajectory_sha256"] != cells[right]["trajectory_sha256"]:
+                raise ValueError(f"{left} and {right} must use the same ordered prefixes")
+    else:
+        grids = [set(int(k) for k in c["validation_ndcg_by_epoch"]) for c in cells.values()]
+        if any(grid != grids[0] for grid in grids):
+            raise ValueError("validation schedules differ")
+
+
+def heads(model, histories, device):
+    oracle = RankingOracle(model, k=10, batch_size=64, cache=False, exclude_history=True, device=device)
+    return oracle.predict_topk(histories)
+
+
+def user_metrics(rankings, reference, targets):
+    rows = []
+    for head, clean, target in zip(rankings, reference, targets, strict=True):
+        hit = target in head
+        gain = 1 / math.log2(head.index(target) + 2) if hit else 0.
+        rows.append((float(hit), gain, len(set(head).intersection(clean)) / max(1, len(clean))))
+    return torch.tensor(rows, dtype=torch.float64)
+
+
+def report_delta(delta):
+    # Paired normal intervals over users, conditional on a single fitted seed.
+    mean = delta.mean(0)
+    radius = 1.96 * delta.std(0) / math.sqrt(len(delta))
+    return {k: {"mean": m, "user_ci95": [m - r, m + r]} for k, m, r in zip(METRICS, mean.tolist(), radius.tolist())}
+
+
+def pair_summary(output):
+    lines = ["# DFME 展示协议配对结果", "",
+             f"ML-1M · SASRec · seed {output['inputs']['seed']} · {output['users']:,} 名用户。",
+             "95% 区间来自同一训练种子下的逐用户配对差值。", "",
+             "| 选点 | 组别 | 实际轮次 | 代理 Agr@10（Clean 参照） | 代理真实 NDCG@10 | 接口 NDCG@50 |",
+             "| --- | --- | ---: | ---: | ---: | ---: |"]
+    for tag in ("100", "80", "best"):
+        for arm in ARMS["pair"]:
+            reading = output["readings"][tag]["cells"][arm]
+            epoch = output["inputs"]["cells"][arm]["snapshots"][tag]["epoch"]
+            lines.append(f"| {tag} | {arm} | {epoch} | {reading['agr_clean@10']:.6f} | "
+                         f"{reading['ndcg@10']:.6f} | {output['display'][arm]['ndcg@50']:.6f} |")
+    lines.extend(["", "| 选点 | 代理 Agr@10 差值 [95% 区间] | 代理真实 NDCG@10 差值 [95% 区间] |",
+                  "| --- | ---: | ---: |"])
+    for tag in ("100", "80", "best"):
+        differences = output["readings"][tag]["paired_differences"]["constrained_minus_random"]
+        values = []
+        for metric in ("agr_clean@10", "ndcg@10"):
+            row = differences[metric]
+            lo, hi = row["user_ci95"]
+            values.append(f"{row['mean']:+.6f} [{lo:+.6f}, {hi:+.6f}]")
+        lines.append(f"| {tag} | " + " | ".join(values) + " |")
+    lines.extend(["", "差值为约束组减随机组。第 100 轮是主结果，第 80 轮检查方向，best 为补充。"])
+    metrics = ("agr_clean@10", "ndcg@10")
+    directions = {}
+    for tag in ("100", "80"):
+        rows = output["readings"][tag]["paired_differences"]["constrained_minus_random"]
+        directions[tag] = [rows[m]["mean"] < 0 for m in metrics]
+    if all(directions["100"]) and all(directions["80"]):
+        lines.append("两个固定轮的两项差值均为负。结合效应量和区间判断是否开展前缀来源 × 排序监督四格。")
+    elif directions["100"] == [True, False] and directions["80"][0]:
+        lines.append("固定第 100 轮只有 Agr@10 下降，保护证据限于对 Clean 前十的复现度。")
+    else:
+        lines.append("两个固定轮的结果尚不足以支持联合保护收益。")
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--study", choices=ARMS, required=True)
+    cli.add_argument("--manifest", type=Path, required=True)
+    cli.add_argument("--template", action="store_true", help="write an empty input manifest")
+    cli.add_argument("--check", action="store_true", help="validate inputs without running inference")
+    cli.add_argument("--output", type=Path)
+    cli.add_argument("--summary", type=Path, help="write a Markdown results table for the pair")
+    cli.add_argument("--device", default="cpu")
+    args = cli.parse_args()
+    display = json.loads(BASE.read_bytes())
+    if args.template:
+        args.manifest.parent.mkdir(parents=True, exist_ok=True)
+        with args.manifest.open("x", encoding="utf-8") as out:
+            json.dump(template(args.study, display), out, indent=2)
+        print(args.manifest)
+        return
+    manifest = json.loads(args.manifest.read_bytes())
+    if manifest["study"] != args.study:
+        cli.error("study differs from manifest")
+    verify(manifest, args.manifest.parent, display)
+    if args.check:
+        print("Matched inputs verified.")
+        return
+    if not args.output or args.output.exists():
+        cli.error("provide a new --output file")
+    if args.summary and (args.study != "pair" or args.summary.exists()
+                         or args.summary.resolve() == args.output.resolve()):
+        cli.error("--summary requires a separate new file for the pair")
+    cfg = _configuration(str(CONFIG))
+    split = _configured_split(cfg)
+    torch.set_num_threads(2)
+    teacher, teacher_path, _ = _load_teacher(cfg, split, "none", Path(cfg["run_root"]), args.device)
+    if _identity(teacher_path) != display["teacher_sha256"] or split.source_sha256 != display["data_sha256"]:
+        raise ValueError("teacher or dataset mismatch")
+    users = sorted(split.users, key=lambda u: len(split.train[u]))
+    histories = [split.train[u] + [split.valid[u]] for u in users]
+    targets = [split.test[u] for u in users]
+    ref = heads(teacher, histories, args.device)
+    clean = user_metrics(ref, ref, targets).mean(0)
+    if (len(users) != display["test_users"] or any(abs(clean[i].item() - display["methods"]["clean"]["metrics"][k]) > 1e-6
+                                                    for i, k in enumerate(METRICS[:2]))):
+        raise ValueError("frozen Clean reference does not reproduce archived utility")
+    cache, readings = {}, {}
+    for tag in expected_snapshots(args.study):
+        matched = {}
+        for arm, cell in manifest["cells"].items():
+            snap = cell["snapshots"][tag]
+            key = snap["sha256"]
+            if key not in cache:
+                payload = torch.load(args.manifest.parent / snap["file"], map_location="cpu", weights_only=True)
+                model = _model(cfg, split.n_items)
+                if payload["model_config"] != model.config():
+                    raise ValueError(f"model configuration differs for {arm}/{tag}")
+                model.load_state_dict(payload["model"])
+                raw = user_metrics(heads(model, histories, args.device), ref, targets)
+                cache[key] = raw
+            matched[arm] = cache[key]
+        readings[tag] = {"cells": {arm: dict(zip(METRICS, raw.mean(0).tolist())) for arm, raw in matched.items()},
+                         "paired_differences": {k: report_delta(v) for k, v in contrasts(args.study, matched).items()}}
+    output = {"study": args.study, "manifest_sha256": _identity(args.manifest), "inputs": manifest,
+              "users": len(users), "display": {k: row["metrics"] for k, row in display["methods"].items()},
+              "readings": readings}
+    if "display_readings" in manifest:
+        output["display"].update({k: row["metrics"] for k, row in manifest["display_readings"].items()})
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("x", encoding="utf-8") as out:
+        json.dump(output, out, indent=2, allow_nan=False)
+    print(args.output)
+    if args.summary:
+        args.summary.parent.mkdir(parents=True, exist_ok=True)
+        with args.summary.open("x", encoding="utf-8") as out:
+            out.write(pair_summary(output))
+        print(args.summary)
+
+
+if __name__ == "__main__":
+    main()

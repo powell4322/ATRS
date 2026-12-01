@@ -1,0 +1,18 @@
+{
+  "backbone": "sasrec",
+  "cells": [
+    {
+      "attack": "dfme",
+      "defense": "b",
+      "file": "b_dfme.json",
+      "sha256": "201f3cf2eb634cadbc6f3953f1adc796436dc2efa386e17a8095a3a05ca0dd4f"
+    }
+  ],
+  "config_sha256": "10e28913a9dcb71110ef1e1e8a49643aa5c3c4a6a1624dcb5227f2e38863de9e",
+  "data_sha256": "b725f3acb3986fe3130bffd1e77a74d182a1f51799567a236dbd60270f95b0a2",
+  "dataset": "ml-1m",
+  "git_commit": "ec951908eebbc5449c51c4aad16fa67708a49000",
+  "protocol": "unified-defense-v1",
+  "schema_version": 1,
+  "seed": 42
+}

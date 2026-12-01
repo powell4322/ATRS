@@ -1,0 +1,163 @@
+"""Regression coverage for frozen-snapshot pairing and the display readouts."""
+import json
+from pathlib import Path
+import sys
+
+import pytest
+import torch
+
+from atrs import a_defense
+from atrs.api import RandomTailEdit
+from atrs.data import load_split
+from atrs.model import SASRec
+
+
+def test_paired_user_tail_readout(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from run_display_comparison import paired_tail_effects
+    gains = {key: {2: 0.1, 1: 0.2, 3: 0.0} for key in ("clean", "random_split", "a_plus_b")}
+    gains["constrained_a_plus_b"] = {3: 0.0, 1: 0.1, 2: 0.3}
+    out = paired_tail_effects(gains)["constrained_minus_random_split"]
+    assert (out["wins"], out["ties"], out["losses"]) == (1, 1, 1)
+    assert out["mean_delta_ndcg50"] == pytest.approx(0.1 / 3)
+
+
+def test_pair_response_matches_constraint_anchor_and_budget(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from train_display_pair import display_oracle
+
+    torch.manual_seed(42)
+    teacher = SASRec(310, max_len=4, hidden=8, layers=1, heads=2, dropout=0, attention_dropout=0)
+    student = SASRec(310, max_len=4, hidden=8, layers=1, heads=2, dropout=0, attention_dropout=0)
+    edit = {"bands": ((20, 30, 5), (50, 60, 5)), "pool_end": 200, "seed": 42}
+    cfg = {"api": {"topk": 100}}
+    prefix = tuple(range(1, 16))
+    clean = display_oracle(teacher, cfg, None, device="cpu", batch_size=2)
+    random_api = display_oracle(teacher, cfg, RandomTailEdit(k=100, **edit), device="cpu", batch_size=2)
+    reference = (torch.tensor([[0, 1, 2, 3]]), torch.tensor([[0, 2, 3, 4]]),
+                 torch.tensor([[0, 5, 6, 7]]))
+    editor = a_defense.LearningProgressEditor(student, reference, k=100, edit=edit,
+                                              candidates=8, margin_rank=.75, margin_neg=1.5)
+    editor.mode = "a+b"
+    editor.query_values = torch.linspace(0, 1, 311, dtype=torch.float64)
+    editor.joint_weight = 0.5
+    editor.tail_cost_constraint = True
+    protected = display_oracle(teacher, cfg, editor, device="cpu", batch_size=2)
+    seen = {}
+    calculate = a_defense.tail_relevance_costs
+    choose = a_defense.choose_admissible
+
+    def capture_cost(pool_ids, scores, candidates, n_items):
+        seen["candidates"] = candidates[0].tolist()
+        seen["costs"] = calculate(pool_ids, scores, candidates, n_items)
+        return seen["costs"]
+
+    def capture_choice(objectives, costs):
+        seen["scores"] = objectives
+        return choose(objectives, costs)
+
+    monkeypatch.setattr(a_defense, "tail_relevance_costs", capture_cost)
+    monkeypatch.setattr(a_defense, "choose_admissible", capture_choice)
+    fallback = tuple(range(1, 122))
+    display, fallback_clean = clean.predict_topk([prefix, fallback])
+    random, fallback_random = random_api.predict_topk([prefix, fallback])
+    selected, fallback_selected = protected.predict_topk([prefix, fallback])
+    assert len(seen["candidates"]) == 8
+    assert random == seen["candidates"][0]
+    admitted = [i for i, cost in enumerate(seen["costs"][0]) if cost <= seen["costs"][0, 0]]
+    winner = max(admitted, key=lambda i: seen["scores"][0, i])
+    assert selected == seen["candidates"][winner]
+    for ranking in (random, selected):
+        assert len(set(ranking)) == 100
+        assert set(prefix).isdisjoint(ranking)
+        assert ranking[:10] == display[:10]
+        assert sum(a != b for a, b in zip(ranking, display)) == 10
+        assert all(sum(a != b for a, b in zip(ranking[lo-1:hi], display[lo-1:hi])) == budget
+                   for lo, hi, budget in edit["bands"])
+    assert fallback_clean == fallback_random == fallback_selected
+    assert random_api.edit_fallbacks == protected.edit_fallbacks == 1
+
+
+@pytest.mark.parametrize("study", ["pair", "joint", "factorial"])
+def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import score_display_study as scorer
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    data = tmp_path / "events.txt"
+    data.write_text("".join(f"{u} {i}\n" for u in range(1, 5) for i in range(4*u-3, 4*u+1)))
+    split = load_split(data)
+    def model():
+        return SASRec(split.n_items, max_len=5, hidden=8, layers=1, heads=2)
+    teacher = model().eval()
+    path = tmp_path / "teacher.pt"
+    torch.save(teacher.state_dict(), path)
+    histories = [split.train[u] + [split.valid[u]] for u in split.users]
+    heads = scorer.heads(teacher, histories, "cpu")
+    v = scorer.user_metrics(heads, heads, [split.test[u] for u in split.users]).mean(0)
+    metrics = {**dict(zip(scorer.METRICS, v.tolist())), "users": 4, "ndcg@50": 0.33}
+    display = {"methods": {arm: {"metrics": metrics} for arm in scorer.METHODS},
+               "protocol": "display_utility_v1", "data_sha256": split.source_sha256, "test_users": 4,
+               "teacher_sha256": scorer._identity(path), "seed": 42}
+    report = tmp_path / "display.json"
+    report.write_text(json.dumps(display))
+    monkeypatch.setattr(scorer, "BASE", report)
+    monkeypatch.setattr(scorer, "_configuration", lambda _: {"run_root": "."})
+    monkeypatch.setattr(scorer, "_configured_split", lambda _: split)
+    monkeypatch.setattr(scorer, "_load_teacher", lambda *args: (teacher, path, None))
+    monkeypatch.setattr(scorer, "_model", lambda *args: model())
+    manifest = scorer.template(study, display)
+    if study == "pair":
+        manifest["mode"] = "formal"
+        manifest["display_readings"] = {arm: {"metrics": metrics, "ordered_top10_matches_clean": 4}
+                                        for arm in ("clean", *scorer.ARMS["pair"])}
+    for arm, cell in manifest["cells"].items():
+        cell.update(rows=8, effective_prefixes=7, logical_queries=10,
+                    initial_state_sha256="a"*64, trajectory_sha256="b"*64)
+        cell["updates_per_epoch"] = 2
+        if study != "factorial":
+            cell["validation_ndcg_by_epoch"] = {"100": 0.6, "80": 0.6}
+        for tag in scorer.expected_snapshots(study):
+            e = {"fixed": 3, "80": 80, "best": 80, "100": 100}[tag]
+            fn = tmp_path / f"{arm}-{e}.pt"
+            if not fn.exists():
+                torch.save({"model": teacher.state_dict(), "model_config": teacher.config(), "epoch": e,
+                            "metadata": {**cell, "training_steps": 2*e, "data_sha256": split.source_sha256,
+                                         "protocol": display["protocol"], "teacher_sha256": display["teacher_sha256"],
+                                         "study_arm": arm, "seed": 42, "study_mode": "formal",
+                                         "synthetic_ndcg@10": 0.6}}, fn)
+            cell["snapshots"][tag] = {"epoch": e, "steps": 2*e, "file": fn.name, "sha256": scorer._identity(fn)}
+    inputs, output = tmp_path/"manifest.json", tmp_path/"out.json"
+    inputs.write_text(json.dumps(manifest))
+    args = ["score", "--study", study, "--manifest", str(inputs), "--output", str(output)]
+    if study == "pair":
+        summary = tmp_path / "summary.md"
+        args += ["--summary", str(summary)]
+    monkeypatch.setattr(sys, "argv", args)
+    scorer.main()
+    result = json.loads(output.read_bytes())
+    for row in result["readings"].values():
+        for effect in row["paired_differences"].values():
+            assert effect["agr_clean@10"]["mean"] == 0
+    if study == "pair":
+        assert "0.330000" in summary.read_text(encoding="utf-8")
+        first = next(iter(manifest["cells"].values()))
+        first["snapshots"]["best"] = first["snapshots"]["100"]
+        with pytest.raises(ValueError, match="earliest"):
+            scorer.verify(manifest, tmp_path, display)
+        first["snapshots"]["best"] = first["snapshots"]["80"]
+        manifest["mode"] = "smoke"
+        with pytest.raises(ValueError, match="requires formal snapshots"):
+            scorer.verify(manifest, tmp_path, display)
+        manifest["mode"] = "formal"
+    first = next(iter(manifest["cells"].values()))
+    first["effective_prefixes"] += 1
+    with pytest.raises(ValueError, match="formal provenance|unmatched effective_prefixes"):
+        scorer.verify(manifest, tmp_path, display)
+
+
+def test_factorial_effect_signs(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from score_display_study import contrasts
+    got = contrasts("factorial", {"00": 10, "01": 8, "10": 9, "11": 4})
+    assert list(got.values()) == [-1, -4, -2, -5, -3]

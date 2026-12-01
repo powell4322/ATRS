@@ -1,0 +1,63 @@
+{
+  "protocol": "display_utility_v1",
+  "device": "cpu",
+  "mode": "check",
+  "display_readings": {
+    "clean": {
+      "metrics": {
+        "protocol": "full",
+        "fold": "test",
+        "users": 6040,
+        "recall@10": 0.12566225165562914,
+        "hr@10": 0.12566225165562914,
+        "ndcg@10": 0.06265679057070751,
+        "ndcg@50": 0.11267293971895383
+      },
+      "ordered_top10_matches_clean": 6040,
+      "edit_histogram": {
+        "0": 6040
+      },
+      "edit_fallbacks": 0,
+      "tail_cost_audit": {}
+    },
+    "random_split": {
+      "metrics": {
+        "protocol": "full",
+        "fold": "test",
+        "users": 6040,
+        "recall@10": 0.12566225165562914,
+        "hr@10": 0.12566225165562914,
+        "ndcg@10": 0.06265679057070751,
+        "ndcg@50": 0.10785940510547713
+      },
+      "ordered_top10_matches_clean": 6040,
+      "edit_histogram": {
+        "10": 6040
+      },
+      "edit_fallbacks": 0,
+      "tail_cost_audit": {}
+    },
+    "constrained_a_plus_b": {
+      "metrics": {
+        "protocol": "full",
+        "fold": "test",
+        "users": 6040,
+        "recall@10": 0.12566225165562914,
+        "hr@10": 0.12566225165562914,
+        "ndcg@10": 0.06265679057070751,
+        "ndcg@50": 0.10796496181298565
+      },
+      "ordered_top10_matches_clean": 6040,
+      "edit_histogram": {
+        "10": 6040
+      },
+      "edit_fallbacks": 0,
+      "tail_cost_audit": {
+        "requests": 6040,
+        "admitted": 27385,
+        "strictly_lower_cost_and_higher_B": 3930,
+        "selected_cost_violations": 0
+      }
+    }
+  }
+}
