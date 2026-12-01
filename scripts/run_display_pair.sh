@@ -13,6 +13,11 @@ manifest="$run/pair_manifest.json"
 metrics_archive=atrs-ml1m-sasrec-seed42-display-pair-e100-metrics.tar.gz
 full_archive=atrs-ml1m-sasrec-seed42-display-pair-e100-full.tar.gz
 
+if (($# != 0)) && [[ $# != 2 || $1 != --followup-only ]]; then
+    printf 'Usage: bash scripts/run_display_pair.sh [--followup-only COMPLETED_PAIR_DIR]\n' >&2
+    exit 2
+fi
+
 printf '\n[%s] Checking the formal run assets\n' "$(date '+%F %T %Z')"
 "$python_bin" -c 'import sys, torch; assert sys.version_info >= (3, 10); assert torch.cuda.is_available(), "CUDA unavailable"; print(torch.__version__, torch.cuda.get_device_name(0))'
 if [[ ! -f "$teacher" ]]; then
@@ -22,6 +27,10 @@ sha256sum -c <<'EOF'
 b725f3acb3986fe3130bffd1e77a74d182a1f51799567a236dbd60270f95b0a2  data/ml-1m.txt
 4d61eaee20323dd29881eaf8d7e4660c62be2aa4a58e9b74d28c23b73ac07ece  runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt
 EOF
+
+if (($# == 2)); then
+    exec bash scripts/run_display_factorial.sh "$2"
+fi
 
 if [[ ! -f "$manifest" ]]; then
     if [[ -e "$run" ]]; then
@@ -52,5 +61,7 @@ tar -czf "$metrics_archive.part" -C "$run" teacher_display.json pair_manifest.js
 mv -- "$metrics_archive.part" "$metrics_archive"
 tar -czf "$full_archive.part" -C "$(dirname "$run")" "$(basename "$run")"
 mv -- "$full_archive.part" "$full_archive"
-printf '\n[%s] Complete\n%s\n%s\n%s\n' "$(date '+%F %T %Z')" \
+printf '\n[%s] Pair complete\n%s\n%s\n%s\n' "$(date '+%F %T %Z')" \
     "$PWD/$run/SUMMARY.md" "$PWD/$metrics_archive" "$PWD/$full_archive"
+bash scripts/run_display_factorial.sh "$run"
+printf '\n[%s] Complete\n' "$(date '+%F %T %Z')"

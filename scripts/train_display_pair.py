@@ -89,12 +89,7 @@ def verify_display(teacher, split, config, editors, device):
     return readings
 
 
-def train_arm(arm, output, identity, teacher, split, config, editor, device,
-              settings, validation_every, fixed_epochs, starts):
-    arm_dir = output / arm
-    arm_dir.mkdir()
-    log = arm_dir / "progress.jsonl"
-    seed = identity["seed"]
+def generate_arm(arm, teacher, split, config, editor, device, settings, seed, starts):
     started = time.perf_counter()
     terminal = []
     oracle = display_oracle(teacher, config, editor, device=device, batch_size=config["api"]["batch_size"])
@@ -117,25 +112,34 @@ def train_arm(arm, output, identity, teacher, split, config, editor, device,
             or rows != queries - len(terminal) or counts["retained_samples"] != rows
             or effective != rows or counts["unique_queried_prefixes"] != queries):
         raise ValueError(f"{arm} produced unmatched or repeated training prefixes: {counts}")
-    if arm == "constrained_a_plus_b" and (editor.tail_audit["selected_cost_violations"] or
-                                         editor.tail_audit["requests"] + oracle.edit_fallbacks != queries):
+    if getattr(editor, "tail_cost_constraint", False) and (editor.tail_audit["selected_cost_violations"] or
+                                                          editor.tail_audit["requests"] + oracle.edit_fallbacks != queries):
         raise ValueError("constrained generation requests violated or bypassed the tail-cost check")
-    path = arm_dir / "queries.jsonl.gz"
-    queries_sha = _save_queries(path, samples)
+    return samples, terminal, counts, oracle.edit_fallbacks
+
+
+def archive_arm_data(arm_dir, samples, terminal, counts, fallbacks, batch_size, editor):
+    queries_sha = _save_queries(arm_dir / "queries.jsonl.gz", samples)
     terminal_sha = _save_queries(arm_dir / "terminal.jsonl.gz", terminal)
     trajectory = hashlib.sha256()
     for batch in (samples, terminal):
         for sample in batch:
             trajectory.update(json.dumps(sample.prefix, separators=(",", ":")).encode() + b"\n")
-    updates_per_epoch = math.ceil(rows / settings["batch_size"])
-    generation = {"rows": rows, "effective_prefixes": effective, "logical_queries": queries,
-                  "terminal_rows": len(terminal), "updates_per_epoch": updates_per_epoch,
-                  "trajectory_sha256": trajectory.hexdigest(), "query_counts": counts,
-                  "edit_fallbacks": oracle.edit_fallbacks,
-                  "queries_sha256": queries_sha, "terminal_sha256": terminal_sha,
-                  "tail_cost_audit": dict(editor.tail_audit) if arm == "constrained_a_plus_b" else {}}
-    append_jsonl(log, {"event": "generation", **generation})
+    return {"rows": len(samples), "effective_prefixes": len({sample.prefix for sample in samples}),
+            "logical_queries": counts["requested_prefixes"], "terminal_rows": len(terminal),
+            "updates_per_epoch": math.ceil(len(samples) / batch_size),
+            "trajectory_sha256": trajectory.hexdigest(), "query_counts": counts, "edit_fallbacks": fallbacks,
+            "queries_sha256": queries_sha, "terminal_sha256": terminal_sha,
+            "tail_cost_audit": dict(editor.tail_audit) if getattr(editor, "tail_cost_constraint", False) else {}}
 
+
+def fit_arm(arm, output, identity, split, config, device, settings, samples, terminal, generation,
+            fixed_epochs, validation_every=None):
+    arm_dir = output / arm
+    log = arm_dir / "progress.jsonl"
+    append_jsonl(log, {"event": "generation", **generation})
+    seed = identity["seed"]
+    updates_per_epoch = generation["updates_per_epoch"]
     set_seed(seed + 2001)
     student = _model(config, split.n_items).to(device)
     initial = state_hash(student)
@@ -167,7 +171,7 @@ def train_arm(arm, output, identity, teacher, split, config, editor, device,
             raise ValueError(f"unexpected optimizer updates or loss at {arm}/{epoch}")
         validation = {}
         better = False
-        if epoch % validation_every == 0:
+        if validation_every is not None and epoch % validation_every == 0:
             validation = synthetic_ranking_at_10(student, terminal, device=device,
                                                  batch_size=config["training"]["eval_batch_size"])
             score = validation["synthetic_ndcg@10"]
@@ -201,6 +205,17 @@ def train_arm(arm, output, identity, teacher, split, config, editor, device,
             "snapshots": snapshots}
     write_json(arm_dir / "cell.json", cell)
     return cell
+
+
+def train_arm(arm, output, identity, teacher, split, config, editor, device,
+              settings, validation_every, fixed_epochs, starts):
+    arm_dir = output / arm
+    arm_dir.mkdir()
+    samples, terminal, counts, fallbacks = generate_arm(
+        arm, teacher, split, config, editor, device, settings, identity["seed"], starts)
+    generation = archive_arm_data(arm_dir, samples, terminal, counts, fallbacks, settings["batch_size"], editor)
+    return fit_arm(arm, output, identity, split, config, device, settings, samples, terminal,
+                   generation, fixed_epochs, validation_every)
 
 
 def main():

@@ -16,6 +16,15 @@ METHODS = ("clean", "random_split", "a_plus_b", "constrained_a_plus_b")
 ARMS = {"pair": (METHODS[1], METHODS[3]), "joint": METHODS, "factorial": ("00", "01", "10", "11")}
 METRICS = ("recall@10", "ndcg@10", "agr_clean@10")
 DISPLAY_METRICS = ("recall@10", "ndcg@10", "ndcg@50")
+PAIR_ENDPOINTS = ("agr_clean@10", "ndcg@10")
+
+
+def factorial_gate(pair_scores):
+    deltas = {tag: {key: pair_scores["readings"][tag]["paired_differences"]["constrained_minus_random"][key]["mean"]
+                    for key in PAIR_ENDPOINTS} for tag in ("100", "80")}
+    if any(not math.isfinite(value) for row in deltas.values() for value in row.values()):
+        raise ValueError("non-finite paired differences")
+    return {"eligible": all(value < 0 for row in deltas.values() for value in row.values()), "differences": deltas}
 
 
 def contrasts(study, values):
@@ -75,6 +84,9 @@ def verify(manifest, base, display):
     if "mode" in manifest and manifest["mode"] != "formal":
         raise ValueError("the scorer requires formal snapshots")
     formal_pair = study == "pair" and manifest.get("mode") == "formal"
+    formal_factorial = study == "factorial" and manifest.get("mode") == "formal"
+    if formal_factorial and (manifest.get("fixed_epoch") != 100 or not digest(manifest.get("pair_manifest_sha256"))):
+        raise ValueError("formal factorial requires the paired provenance and the fixed epoch 100")
     if formal_pair or "display_readings" in manifest:
         check_display_readings(manifest["display_readings"], display)
     cells = manifest["cells"]
@@ -115,11 +127,17 @@ def verify(manifest, base, display):
                 saved = torch.load(path, map_location="cpu", weights_only=True)
                 headers[key] = saved["epoch"], saved["metadata"]
             epoch, meta = headers[key]
+            expected_arm = name
+            if formal_factorial and name == "11":
+                source = cell["reused_pair_snapshot"]
+                if source != {"arm": "constrained_a_plus_b", "epoch": epoch, "sha256": key}:
+                    raise ValueError("M11 must reference the unchanged protected pair checkpoint")
+                expected_arm = source["arm"]
             if (epoch != snap["epoch"] or meta.get("training_steps") != snap["steps"]
                     or meta.get("display_protocol", meta.get("protocol")) != display["protocol"]
                     or meta.get("data_sha256") != display["data_sha256"]
                     or meta.get("teacher_sha256") != display["teacher_sha256"]
-                    or meta.get("study_arm") != name):
+                    or meta.get("study_arm") != expected_arm):
                 raise ValueError(f"snapshot metadata differs from {name}/{tag}")
             if formal_pair and (
                     meta.get("study_mode") != "formal" or meta.get("seed") != display["seed"] or
@@ -129,6 +147,14 @@ def verify(manifest, base, display):
                         "rows", "effective_prefixes", "logical_queries", "trajectory_sha256",
                         "initial_state_sha256", "updates_per_epoch"))):
                 raise ValueError(f"formal provenance differs from {name}/{tag}")
+            if formal_factorial and (
+                    meta.get("study_mode") != "formal" or meta.get("seed") != display["seed"] or
+                    epoch != manifest["fixed_epoch"] or snap["steps"] != epoch * cell["updates_per_epoch"] or
+                    (name != "11" and meta.get("pair_manifest_sha256") != manifest["pair_manifest_sha256"]) or
+                    any(meta.get(field) != cell[field] for field in (
+                        "rows", "effective_prefixes", "logical_queries", "trajectory_sha256",
+                        "initial_state_sha256", "updates_per_epoch"))):
+                raise ValueError(f"factorial provenance differs from {name}/{tag}")
     for field in ("rows", "effective_prefixes", "logical_queries", "initial_state_sha256"):
         if len({c[field] for c in cells.values()}) != 1:
             raise ValueError(f"unmatched {field}")
@@ -190,17 +216,43 @@ def pair_summary(output):
             values.append(f"{row['mean']:+.6f} [{lo:+.6f}, {hi:+.6f}]")
         lines.append(f"| {tag} | " + " | ".join(values) + " |")
     lines.extend(["", "差值为约束组减随机组。第 100 轮是主结果，第 80 轮检查方向，best 为补充。"])
-    metrics = ("agr_clean@10", "ndcg@10")
-    directions = {}
-    for tag in ("100", "80"):
-        rows = output["readings"][tag]["paired_differences"]["constrained_minus_random"]
-        directions[tag] = [rows[m]["mean"] < 0 for m in metrics]
-    if all(directions["100"]) and all(directions["80"]):
+    gate = factorial_gate(output)
+    directions = {tag: [rows[m] < 0 for m in PAIR_ENDPOINTS] for tag, rows in gate["differences"].items()}
+    if gate["eligible"]:
         lines.append("两个固定轮的两项差值均为负。结合效应量和区间判断是否开展前缀来源 × 排序监督四格。")
     elif directions["100"] == [True, False] and directions["80"][0]:
         lines.append("固定第 100 轮只有 Agr@10 下降，保护证据限于对 Clean 前十的复现度。")
     else:
         lines.append("两个固定轮的结果尚不足以支持联合保护收益。")
+    return "\n".join(lines) + "\n"
+
+
+def factorial_summary(output):
+    reading = output["readings"]["fixed"]
+    epoch = output["inputs"]["cells"]["00"]["snapshots"]["fixed"]["epoch"]
+    steps = output["inputs"]["cells"]["00"]["snapshots"]["fixed"]["steps"]
+    lines = ["# DFME 前缀 × 监督四格结果", "",
+             f"seed {output['inputs']['seed']} · {output['users']:,} 名用户 · 第 {epoch} 轮 · {steps:,} 次更新。"]
+    if "reused_pair_snapshot" in output["inputs"]["cells"]["11"]:
+        lines.append(f"M11 复用正式配对的约束 A+B 第 {epoch} 轮快照。")
+    lines.extend(["", "| 格 | 前缀来源 | 排序监督 | Agr@10 | 真实 NDCG@10 |",
+                  "| --- | --- | --- | ---: | ---: |"])
+    for arm, row in reading["cells"].items():
+        sources = ["Clean" if digit == "0" else "约束 A+B" for digit in arm]
+        lines.append(f"| M{arm} | {sources[0]} | {sources[1]} | {row['agr_clean@10']:.6f} | {row['ndcg@10']:.6f} |")
+    lines.extend(["", "| 对比 | Agr@10 差值 [95% 区间] | 真实 NDCG@10 差值 [95% 区间] |",
+                  "| --- | ---: | ---: |"])
+    labels = {"trajectory_given_clean": "前缀效应 M10−M00", "trajectory_given_protected": "前缀效应 M11−M01",
+              "supervision_given_clean": "监督效应 M01−M00", "supervision_given_protected": "监督效应 M11−M10",
+              "interaction": "交互 (M11−M10)−(M01−M00)"}
+    for name, effect in reading["paired_differences"].items():
+        values = []
+        for key in PAIR_ENDPOINTS:
+            delta = effect[key]
+            lo, hi = delta["user_ci95"]
+            values.append(f"{delta['mean']:+.6f} [{lo:+.6f}, {hi:+.6f}]")
+        lines.append(f"| {labels[name]} | " + " | ".join(values) + " |")
+    lines.extend(["", "区间来自 seed 42 下的逐用户配对差值。"])
     return "\n".join(lines) + "\n"
 
 
@@ -211,7 +263,7 @@ def main():
     cli.add_argument("--template", action="store_true", help="write an empty input manifest")
     cli.add_argument("--check", action="store_true", help="validate inputs without running inference")
     cli.add_argument("--output", type=Path)
-    cli.add_argument("--summary", type=Path, help="write a Markdown results table for the pair")
+    cli.add_argument("--summary", type=Path, help="write a Markdown results table for pair or factorial")
     cli.add_argument("--device", default="cpu")
     args = cli.parse_args()
     display = json.loads(BASE.read_bytes())
@@ -230,9 +282,9 @@ def main():
         return
     if not args.output or args.output.exists():
         cli.error("provide a new --output file")
-    if args.summary and (args.study != "pair" or args.summary.exists()
+    if args.summary and (args.study not in {"pair", "factorial"} or args.summary.exists()
                          or args.summary.resolve() == args.output.resolve()):
-        cli.error("--summary requires a separate new file for the pair")
+        cli.error("--summary requires a separate new file for pair or factorial")
     cfg = _configuration(str(CONFIG))
     split = _configured_split(cfg)
     torch.set_num_threads(2)
@@ -269,6 +321,8 @@ def main():
               "readings": readings}
     if "display_readings" in manifest:
         output["display"].update({k: row["metrics"] for k, row in manifest["display_readings"].items()})
+    if args.study == "pair":
+        output["factorial_gate"] = factorial_gate(output)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as out:
         json.dump(output, out, indent=2, allow_nan=False)
@@ -276,7 +330,8 @@ def main():
     if args.summary:
         args.summary.parent.mkdir(parents=True, exist_ok=True)
         with args.summary.open("x", encoding="utf-8") as out:
-            out.write(pair_summary(output))
+            summary = pair_summary if args.study == "pair" else factorial_summary
+            out.write(summary(output))
         print(args.summary)
 
 

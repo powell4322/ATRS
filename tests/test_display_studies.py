@@ -111,6 +111,8 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
         manifest["mode"] = "formal"
         manifest["display_readings"] = {arm: {"metrics": metrics, "ordered_top10_matches_clean": 4}
                                         for arm in ("clean", *scorer.ARMS["pair"])}
+    if study == "factorial":
+        manifest.update(mode="formal", pair_manifest_sha256="c"*64, fixed_epoch=100)
     for arm, cell in manifest["cells"].items():
         cell.update(rows=8, effective_prefixes=7, logical_queries=10,
                     initial_state_sha256="a"*64, trajectory_sha256="b"*64)
@@ -118,19 +120,23 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
         if study != "factorial":
             cell["validation_ndcg_by_epoch"] = {"100": 0.6, "80": 0.6}
         for tag in scorer.expected_snapshots(study):
-            e = {"fixed": 3, "80": 80, "best": 80, "100": 100}[tag]
+            e = {"fixed": 100, "80": 80, "best": 80, "100": 100}[tag]
             fn = tmp_path / f"{arm}-{e}.pt"
             if not fn.exists():
+                source = "constrained_a_plus_b" if arm == "11" else arm
                 torch.save({"model": teacher.state_dict(), "model_config": teacher.config(), "epoch": e,
                             "metadata": {**cell, "training_steps": 2*e, "data_sha256": split.source_sha256,
                                          "protocol": display["protocol"], "teacher_sha256": display["teacher_sha256"],
-                                         "study_arm": arm, "seed": 42, "study_mode": "formal",
+                                         "study_arm": source, "seed": 42, "study_mode": "formal",
+                                         "pair_manifest_sha256": "c"*64,
                                          "synthetic_ndcg@10": 0.6}}, fn)
             cell["snapshots"][tag] = {"epoch": e, "steps": 2*e, "file": fn.name, "sha256": scorer._identity(fn)}
+            if arm == "11":
+                cell["reused_pair_snapshot"] = {"arm": source, "epoch": e, "sha256": scorer._identity(fn)}
     inputs, output = tmp_path/"manifest.json", tmp_path/"out.json"
     inputs.write_text(json.dumps(manifest))
     args = ["score", "--study", study, "--manifest", str(inputs), "--output", str(output)]
-    if study == "pair":
+    if study in {"pair", "factorial"}:
         summary = tmp_path / "summary.md"
         args += ["--summary", str(summary)]
     monkeypatch.setattr(sys, "argv", args)
@@ -150,9 +156,16 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="requires formal snapshots"):
             scorer.verify(manifest, tmp_path, display)
         manifest["mode"] = "formal"
+    if study == "factorial":
+        assert "M11 复用" in summary.read_text(encoding="utf-8")
+        source = manifest["cells"]["11"]["reused_pair_snapshot"]
+        source["arm"] = "random_split"
+        with pytest.raises(ValueError, match="unchanged protected"):
+            scorer.verify(manifest, tmp_path, display)
+        source["arm"] = "constrained_a_plus_b"
     first = next(iter(manifest["cells"].values()))
     first["effective_prefixes"] += 1
-    with pytest.raises(ValueError, match="formal provenance|unmatched effective_prefixes"):
+    with pytest.raises(ValueError, match="provenance|unmatched effective_prefixes"):
         scorer.verify(manifest, tmp_path, display)
 
 
@@ -161,3 +174,14 @@ def test_factorial_effect_signs(monkeypatch):
     from score_display_study import contrasts
     got = contrasts("factorial", {"00": 10, "01": 8, "10": 9, "11": 4})
     assert list(got.values()) == [-1, -4, -2, -5, -3]
+
+
+def test_factorial_only_triggers_for_both_fixed_epochs(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from score_display_study import PAIR_ENDPOINTS, factorial_gate
+    scores = {"readings": {tag: {"paired_differences": {"constrained_minus_random": {
+        key: {"mean": -0.01} for key in PAIR_ENDPOINTS}}} for tag in ("80", "100")}}
+    assert factorial_gate(scores)["eligible"]
+    row = scores["readings"]["80"]["paired_differences"]["constrained_minus_random"]
+    row["ndcg@10"]["mean"] = 0.0
+    assert not factorial_gate(scores)["eligible"]
