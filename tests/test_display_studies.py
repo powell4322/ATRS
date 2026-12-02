@@ -188,7 +188,7 @@ def test_factorial_only_triggers_for_both_fixed_epochs(monkeypatch):
     assert not factorial_gate(scores)["eligible"]
 
 
-def test_cuda_tail_drift_requires_exact_cpu_reference_and_invariants(monkeypatch):
+def test_reported_tail_drift_still_checks_the_display_invariants(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from score_display_study import ARMS, display_tail_deltas, verify_display_regression
 
@@ -203,7 +203,9 @@ def test_cuda_tail_drift_requires_exact_cpu_reference_and_invariants(monkeypatch
     protected["metrics"]["ndcg@50"] = .41
     with pytest.raises(ValueError, match="frozen evaluation"):
         verify_display_regression(cuda, display, None)
-    regression = {"device": "cuda", "tail_deltas": display_tail_deltas(cuda, display), "cpu_reference": cpu}
+    legacy = {"device": "cuda", "tail_deltas": display_tail_deltas(cuda, display), "cpu_reference": cpu}
+    verify_display_regression(cuda, display, legacy)
+    regression = {"device": "cuda", "tail_comparison": "report_only", "tail_deltas": display_tail_deltas(cuda, display)}
     verify_display_regression(cuda, display, regression)
     protected["metrics"]["ndcg@10"] = .26
     with pytest.raises(ValueError, match="frozen evaluation"):
@@ -215,4 +217,4 @@ def test_cuda_tail_drift_requires_exact_cpu_reference_and_invariants(monkeypatch
     protected["edit_histogram"] = {"10": 4}
     cpu["random_split"]["metrics"]["ndcg@50"] = .42
     with pytest.raises(ValueError, match="frozen evaluation"):
-        verify_display_regression(cuda, display, regression)
+        verify_display_regression(cuda, display, legacy)

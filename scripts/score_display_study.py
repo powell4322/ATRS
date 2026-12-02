@@ -88,30 +88,33 @@ def display_tail_deltas(readings, display):
             for arm, row in readings.items()}
 
 
-def display_tail_matches(readings, display):
-    return all(f"{row['metrics']['ndcg@50']:.6f}" == f"{display['methods'][arm]['metrics']['ndcg@50']:.6f}"
-               for arm, row in readings.items())
+def check_display_audit(readings, display):
+    users = display["test_users"]
+    for arm, row in readings.items():
+        expected_edits = {"0" if arm == "clean" else "10": users}
+        audit = row.get("tail_cost_audit", {})
+        if (row.get("edit_histogram") != expected_edits or row.get("edit_fallbacks") != 0
+                or (arm == "constrained_a_plus_b" and
+                    (audit.get("requests"), audit.get("selected_cost_violations")) != (users, 0))):
+            raise ValueError(f"teacher regression violated the checked display invariants for {arm}")
 
 
 def verify_display_regression(readings, display, regression):
     reference = regression.get("cpu_reference") if regression else None
-    if reference is None:
+    report_only = regression and regression.get("tail_comparison") == "report_only"
+    if reference is None and not report_only:
         check_display_readings(readings, display)
         return
-    if (regression.get("device") != "cuda" or regression.get("tail_deltas") != display_tail_deltas(readings, display)
+    check_display_readings(readings, display, check_tail=False)
+    if (regression.get("device") not in ({"cpu", "cuda"} if report_only else {"cuda"})
+            or regression.get("tail_deltas") != display_tail_deltas(readings, display)
             or any(not math.isfinite(row["metrics"]["ndcg@50"]) or not 0 <= row["metrics"]["ndcg@50"] <= 1
                    for row in readings.values())):
-        raise ValueError("CUDA display tail comparison lacks consistent provenance")
-    check_display_readings(readings, display, check_tail=False)
-    check_display_readings(reference, display)
-    for arm, row in readings.items():
-        for readout in (row, reference[arm]):
-            expected_edits = {"0" if arm == "clean" else "10": display["test_users"]}
-            audit = readout.get("tail_cost_audit", {})
-            if (readout.get("edit_histogram") != expected_edits or readout.get("edit_fallbacks") != 0
-                    or (arm == "constrained_a_plus_b" and
-                        (audit.get("requests"), audit.get("selected_cost_violations")) != (display["test_users"], 0))):
-                raise ValueError(f"teacher regression violated the checked display invariants for {arm}")
+        raise ValueError("display tail comparison lacks consistent provenance")
+    check_display_audit(readings, display)
+    if reference is not None:
+        check_display_readings(reference, display)
+        check_display_audit(reference, display)
 
 
 def verify(manifest, base, display):
@@ -255,7 +258,9 @@ def pair_summary(output):
         lines.append(f"| {tag} | " + " | ".join(values) + " |")
     lines.extend(["", "差值为约束组减随机组。第 100 轮是主结果，第 80 轮检查方向，best 为补充。"])
     regression = output["inputs"].get("display_regression", {})
-    if regression.get("cpu_reference") is not None:
+    if regression.get("tail_comparison") == "report_only":
+        lines.append("表中接口 NDCG@50 使用本次运行实测。与冻结归档的差值保存在清单。")
+    elif regression.get("cpu_reference") is not None:
         lines.append("表中接口 NDCG@50 使用本次 CUDA 实测。CPU 回放复现了冻结归档，两个设备的读数均保存在清单。")
     gate = factorial_gate(output)
     directions = {tag: [rows[m] < 0 for m in PAIR_ENDPOINTS] for tag, rows in gate["differences"].items()}

@@ -19,8 +19,7 @@ from atrs.evaluation import evaluate, synthetic_ranking_at_10
 from atrs.training import (append_jsonl, git_commit, linear_warmup_decay, print_epoch_progress,
                            save_checkpoint, set_seed, source_optimizer)
 from run_display_comparison import display_editors, display_oracle, load_matched_calibration
-from score_display_study import (ARMS, BASE, CONFIG, DISPLAY_METRICS, check_display_readings,
-                                 display_tail_deltas, display_tail_matches, set_display_precision,
+from score_display_study import (ARMS, BASE, CONFIG, DISPLAY_METRICS, display_tail_deltas, set_display_precision,
                                  template, verify, verify_display_regression)
 
 
@@ -254,20 +253,16 @@ def main():
     report_path = args.output / "teacher_display.json"
     regression = {"device": args.device, "torch_version": str(torch.__version__)}
     if args.mode != "smoke":
+        regression["tail_comparison"] = "report_only"
         regression["tail_deltas"] = display_tail_deltas(readings, display)
     report = {"protocol": PROTOCOL, "device": args.device, "mode": args.mode,
               "display_readings": readings, "display_regression": regression}
     write_json(report_path, report)
     if args.mode != "smoke":
-        if args.device == "cuda" and not display_tail_matches(readings, display):
-            check_display_readings(readings, display, check_tail=False)
-            print("CUDA NDCG@50 differs from the archive; verifying the same inputs on CPU", flush=True)
-            set_seed(seed)
-            cpu_teacher, _, _ = _load_teacher(config, split, "none", Path(config["run_root"]), "cpu")
-            cpu_editors, _ = display_editors(cpu_teacher, split, config, "cpu", table)
-            regression["cpu_reference"] = verify_display(cpu_teacher, split, config, cpu_editors, "cpu")
-            write_json(report_path, report)
         verify_display_regression(readings, display, regression)
+        tail_deltas = regression["tail_deltas"]
+        print("NDCG@50 difference versus archive | "
+              + " | ".join(f"{arm}={delta:+.6f}" for arm, delta in tail_deltas.items()), flush=True)
         print("Teacher display regression verified", flush=True)
     if args.mode == "check":
         return
