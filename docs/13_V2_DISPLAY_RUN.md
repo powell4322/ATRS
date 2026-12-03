@@ -1,0 +1,45 @@
+# ATRS V2 首批展示实验 · 矩池云运行说明
+
+本次运行回答一个可直接检验的问题。在同一真实用户、同一教师、同样十个供体的条件下，改变替换位置，会让多少真实目标掉出前 20、50 或 100？默认运行验证集，先看尾部效用和受影响的相邻边，再决定是否值得投入下一阶段的代理实验。
+
+| 条件 | 替换位置（从 1 计） | 主要读数 |
+| --- | --- | --- |
+| Clean | 保留原始 Top-100 | 真实留一目标的 Recall、NDCG 及按排名段的曝光 |
+| 随机 split | 20–30、50–60 各随机 5 项 | 同用户、同预算基线 |
+| near_head | 11–20 全部替换 | 连续 10 项触及 11 条相邻边 |
+| dispersed | 13、18、23、28、33、38、43、48、53、58 | 分散 10 项触及 20 条相邻边 |
+
+编辑组在完整历史过滤后的排名 101–200 中共用十个供体。程序逐用户核验供体集合、十个不同的编辑位置、物品唯一性、历史排除和有序前十。连续和分散两组也改变了平均编辑名次，分别为 15.5、35.5。若需要解释间距效应，后续可在同一平均深度加入 31–40 连续组。
+
+## 从上传包运行
+
+在带 CUDA 的 PyTorch 镜像运行，Python 至少 3.10，PyTorch 2.3 至 2.x。将本地生成的 atrs-v2-display.zip 上传到实例持久磁盘，进入文件所在目录。包内含代码、ML-1M 原始字节和本次冻结的教师权重。
+
+```bash
+set -e
+unzip -q atrs-v2-display.zip -d atrs-v2-display
+cd atrs-v2-display
+sha256sum -c SHA256SUMS
+python -c 'import torch; assert torch.cuda.is_available(), "CUDA unavailable"; print(torch.__version__, torch.cuda.get_device_name(0))'
+PYTHONPATH=src python -u scripts/audit_v2_display.py --device cuda --fold valid --batch-size 64 --output runs/v2_display_audit/valid_cuda.json
+```
+
+已有仓库可切到 `codex/v2-display-audit` 并在仓库根运行最后一条命令。数据默认读取 `data/ml-1m.txt`，教师默认读取 `runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt`，也可用 `--teacher` 指定上传后的路径。程序校验两份输入的 SHA-256。已有输出路径会被保护，重复运行请换输出文件名。
+
+## 读取结果
+
+| JSON 字段 | 分母与用途 |
+| --- | --- |
+| `training_events`、`group_sizes` | 仅用真实训练事件定义分组。物品按计数降序、同频按 ID 升序，分位边界向上取整 |
+| `arms.<组>.rank_exposure` | 每组按名次 1–10、11–20、21–40、41–60、61–100 统计展示次数，输出目录覆盖数、熵、Gini 和五个热度组的份额 |
+| `arms.<组>.metrics`、`target_groups` | 整体及按留一目标热度分组的样本量和教师 Recall、NDCG，截断为 10、20、50、100。完整历史内重复出现的目标按实际展示计为未命中 |
+| `arms.<组>.mean_structure` | 每请求平均编辑名次、变动位置数、相邻边数和尾部代价。代价是变动位置的折扣分数损失均值，再除以当前候选池分数极差 |
+| `differences` | 同用户方法差值、胜平负及正态近似 95% 区间。只反映当前种子下的用户差异 |
+| `archived_pair` | 传入完整配对归档后，分别统计初始物品、实际后继、分组转移和所有请求的返回曝光。初始物品单列，后继只从完整末端序列计一次 |
+| `clean_surrogate_e100` | 传入同协议已有正式 Clean 第 100 轮权重后，给出代理真实 Recall@10、NDCG@10 和相对 Clean 教师的 Agr@10 |
+
+可选字段默认输出 null。在同一条运行命令中加入 `--archive-dir /实际路径/含pair_manifest的目录` 可读取历史曝光，要求原始清单和两组 queries、terminal 压缩文件的哈希与正式归档一致。加入 `--clean-snapshot /实际路径/clean_epoch_100.pt` 可补评已有权重，程序检查轮次、初态、更新数、数据和教师来源。与既有正式测试值比较时使用相同 test 折和批量 64。默认 valid 仅用于位置筛选；为冻结方案作测试报告时请预先登记报告的对照。
+
+有序前十及编辑预算应逐用户达标。近头策略若在 NDCG@20 和 @50 上均损失较大，可以先搁置它。分散策略即便覆盖更多相邻边，也要等同协议代理的真实 Recall@10、NDCG@10 齐备后再判断防御收益。
+
+本地可用 `python scripts/package_v2_display.py --output artifacts/atrs-v2-display.zip` 重新打包；输出目录中已有同名文件时请另取文件名。Git 提交包含实验入口、回归测试和本说明，冻结权重由上传包提供。
