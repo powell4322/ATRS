@@ -13,7 +13,7 @@ from atrs.cli import _configuration, _configured_split, _identity, _load_teacher
 BASE = Path("result/display_utility_v1/ml1m_sasrec_seed42/result.json")
 CONFIG = Path("result/a_plus_b_dfme_100/ml1m_sasrec_seed42/config.json")
 METHODS = ("clean", "random_split", "a_plus_b", "constrained_a_plus_b")
-FIXED_PREFIX_STUDIES = ("rank_only", "cost_only")
+FIXED_PREFIX_STUDIES = ("rank_only", "cost_only", "fixed_random_split")
 ARMS = {"pair": (METHODS[1], METHODS[3]), "joint": METHODS, "factorial": ("00", "01", "10", "11"),
         "e00": ("clean",), **{study: ("clean", study) for study in FIXED_PREFIX_STUDIES}}
 METRICS = ("recall@10", "ndcg@10", "agr_clean@10")
@@ -33,7 +33,10 @@ def contrasts(study, values):
     if study == "e00":
         return {}
     if study in FIXED_PREFIX_STUDIES:
-        return {f"{study}_minus_clean": values[study] - values["clean"]} if "clean" in values else {}
+        out = {f"{study}_minus_clean": values[study] - values["clean"]} if "clean" in values else {}
+        if study == "fixed_random_split" and "cost_only" in values:
+            out["cost_only_minus_fixed_random_split"] = values["cost_only"] - values[study]
+        return out
     if study == "factorial":
         a, b, c, d = (values[k] for k in ARMS[study])
         return {"trajectory_given_clean": c - a, "trajectory_given_protected": d - b,

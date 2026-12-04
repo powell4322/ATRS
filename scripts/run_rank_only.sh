@@ -6,8 +6,8 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=COMPATIBLE
 
 policy=${1:-rank_only}
-if (($# > 1)) || [[ "$policy" != rank_only && "$policy" != cost_only ]]; then
-    printf 'Usage: bash scripts/run_rank_only.sh [rank_only|cost_only]\n' >&2
+if (($# > 1)) || [[ "$policy" != rank_only && "$policy" != cost_only && "$policy" != fixed_random_split ]]; then
+    printf 'Usage: bash scripts/run_rank_only.sh [rank_only|cost_only|fixed_random_split]\n' >&2
     exit 2
 fi
 python_bin=${ATRS_PYTHON:-python}
@@ -37,11 +37,16 @@ if [[ ! -s "$clean_run/clean/queries.jsonl.gz" ]]; then
     fi
 fi
 
+comparison=()
+cost_run=${ATRS_COST_ONLY_RUN:-/root/workspace/ATRS-v2-cost-only/runs/cost_only_v1/ml1m_sasrec_seed42}
+if [[ "$policy" == fixed_random_split && -s "$cost_run/cost_only_manifest.json" && -s "$cost_run/scores.json" ]]; then
+    comparison=(--cost-only-run "$cost_run")
+fi
 if [[ ! -s "$manifest" ]]; then
-    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode check --device cuda --clean-run "$clean_run"
-    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode formal --device cuda --clean-run "$clean_run" --output "$run"
+    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode check --device cuda --clean-run "$clean_run" "${comparison[@]}"
+    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode formal --device cuda --clean-run "$clean_run" --output "$run" "${comparison[@]}"
 elif [[ ! -s "$run/scores.json" && ! -s "$run/SUMMARY.md" ]]; then
-    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode evaluate --device cuda --clean-run "$clean_run" --output "$run"
+    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode evaluate --device cuda --clean-run "$clean_run" --output "$run" "${comparison[@]}"
 fi
 
 "$python_bin" -c 'import json, sys; assert json.load(open(sys.argv[1]))["status"] == "EVALUATED"' "$run/status.json"

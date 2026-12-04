@@ -34,8 +34,10 @@ def protected_prefixes(base, cell, n_items, limits=(None, None)):
 
 def cross_rank(arm, prefixes, teacher, config, editor, device, batch_size):
     oracle = display_oracle(teacher, config, editor, device=device, batch_size=batch_size)
-    if editor is not None:
+    check_cost = getattr(editor, "tail_cost_constraint", False)
+    if check_cost:
         editor.tail_audit.clear()
+    label = f"M{arm}" if arm in {"01", "10"} else arm
     total = sum(map(len, prefixes))
     batches = []
     done = 0
@@ -49,14 +51,14 @@ def cross_rank(arm, prefixes, teacher, config, editor, device, batch_size):
             samples.extend(Sample(prefix, tuple(ranking)) for prefix, ranking in zip(part, rankings, strict=True))
             done += len(part)
             if (start // batch_size) % 400 == 0 or done == total:
-                print(f"M{arm} | reranked {done:,}/{total:,} frozen prefixes", flush=True)
+                print(f"{label} | reranked {done:,}/{total:,} frozen prefixes", flush=True)
         batches.append(samples)
     oracle.counts.retained_samples = len(batches[0])
     counts = oracle.counters()
     if counts["requested_prefixes"] != total or counts["unique_queried_prefixes"] != total:
         raise ValueError("replay changed the matched query budget")
-    if editor is not None and (editor.tail_audit["selected_cost_violations"] or
-                               editor.tail_audit["requests"] + oracle.edit_fallbacks != total):
+    if check_cost and (editor.tail_audit["selected_cost_violations"] or
+                       editor.tail_audit["requests"] + oracle.edit_fallbacks != total):
         raise ValueError("replay violated or bypassed the tail-cost check")
     return (*batches, counts, oracle.edit_fallbacks)
 

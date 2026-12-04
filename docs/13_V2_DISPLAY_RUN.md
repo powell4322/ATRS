@@ -46,6 +46,12 @@ tar -czf atrs-ml1m-sasrec-seed42-e00-full.tar.gz -C "$(dirname "$run")" "$(basen
 
 结果写入 `runs/cost_only_v1/ml1m_sasrec_seed42/`，自动生成 `atrs-ml1m-sasrec-seed42-cost-only-e100-metrics.tar.gz` 和 `atrs-ml1m-sasrec-seed42-cost-only-e100-full.tar.gz`。第 100 轮是主结果，逐用户差值为仅低代价替换减 Clean。
 
+## 固定 E00 前缀的 Random Split
+
+`bash scripts/run_rank_only.sh fixed_random_split` 使用 E00 的原始前缀和训练日程。对每份响应返回低代价组八个候选中的候选零，由相同的 Random Split 规则从原排名第 101–200 位选十个供体。两组使用相同的两个替换区间、预算、数据与初态。有序前十逐用户核对。第 100 轮是主读数，第 80 轮用于检查方向。
+
+如当前实例保留 `ATRS-v2-cost-only` 的正式权重，脚本会自动读取它们，输出「低代价替换减固定 Random Split」的逐用户差值和 95% 区间。可用 `ATRS_COST_ONLY_RUN` 指定结果目录。结果位于 `runs/fixed_random_split_v1/ml1m_sasrec_seed42/`，评分完成后从仓库根下载 `atrs-ml1m-sasrec-seed42-fixed-random-split-e100-metrics.tar.gz`。
+
 ## E01–E07 教师侧回放
 
 本次运行回答一个可直接检验的问题。在同一真实用户、同一教师、同样十个供体的条件下，改变替换位置，会让多少真实目标掉出前 20、50 或 100？默认运行验证集，先看尾部效用和受影响的相邻边，再决定是否值得投入下一阶段的代理实验。
