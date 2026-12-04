@@ -87,7 +87,47 @@
       }
     }
   },
-  "display_clean_e100": null,
+  "display_clean_e100": {
+    "archive": "atrs-ml1m-sasrec-seed42-e00-metrics.tar.gz",
+    "archive_sha256": "4154f5b5b9e52de76f6c1a3b733065f0fb52173449910ac28a3a5333040ce08d",
+    "scores_sha256": "61c733dcde6e5ee463996586dd036ab648b7db3a38e90f9ec92b22b9f288619e",
+    "manifest_sha256": "4f52a25e671a27a90fb66cc0a241ad6520c47283f72639b68f84cf0c06d6baf3",
+    "pair_manifest_sha256": "453861f504ee9961d2d1a982fb4672987c210f522f8de7e660266e6369837816",
+    "initial_state_sha256": "c8471cb7380f5269049a91578c94e2f1aaeed9b0afc1b1128742bdeaa4a57415",
+    "data_sha256": "b725f3acb3986fe3130bffd1e77a74d182a1f51799567a236dbd60270f95b0a2",
+    "teacher_sha256": "4d61eaee20323dd29881eaf8d7e4660c62be2aa4a58e9b74d28c23b73ac07ece",
+    "git_commit": "0a8081fd8e78ce88bb5d73e425a31b167e89c8a9",
+    "protocol": "display_utility_v1",
+    "device": "cuda",
+    "torch_version": "2.6.0+cu124",
+    "seed": 42,
+    "status": "EVALUATED",
+    "test_users": 6040,
+    "logical_queries": 200000,
+    "training_rows": 199000,
+    "training_steps": 155500,
+    "teacher": {
+      "recall@10": 0.12566225165562914,
+      "ndcg@10": 0.06265678969275422
+    },
+    "readings": {
+      "80": {
+        "recall@10": 0.10894039735099338,
+        "ndcg@10": 0.05311651786696601,
+        "agr_clean@10": 0.6753145695364239
+      },
+      "100": {
+        "recall@10": 0.11009933774834436,
+        "ndcg@10": 0.053293820659211906,
+        "agr_clean@10": 0.6899337748344371
+      }
+    },
+    "best_epoch": 100,
+    "snapshot_sha256": {
+      "80": "3350beefba99b35817e187b182569ff82cbbd02845305a1dc580587e2b3ced2c",
+      "100": "8532cce32f11c409d68b137281a4f354f7bc10594b69d4a4e058153cf829975a"
+    }
+  },
   "formal_factorial_e100": {
     "00": null,
     "01": null,

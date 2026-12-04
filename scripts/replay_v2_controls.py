@@ -21,6 +21,11 @@ from audit_v2_display import (
     popularity_groups,
 )
 from v2_validation_pool import validation_pools
+from atrs.api import TailOrderEdit
+
+
+SPLIT_EDIT = RandomTailEdit(k=100, pool_end=200, seed=42, bands=BANDS["random_split"])
+ORDER_EDIT = TailOrderEdit(SPLIT_EDIT)
 
 
 def replace(clean, positions, donors):
@@ -39,7 +44,7 @@ def candidate_controls(pool, values, context, frequency, groups, group_totals, r
     context = tuple(context)
     clean = pool[:100]
     scores = dict(zip(pool, values, strict=True))
-    split = RandomTailEdit(k=100, pool_end=200, seed=42, bands=BANDS["random_split"])(context, pool)
+    split = SPLIT_EDIT(context, pool)
     pos = [i for i in range(100) if split[i] != clean[i]]
     donors = [split[i] for i in pos]
     rng = random.Random(f"v2_controls:42:{context}")
@@ -90,7 +95,7 @@ def candidate_controls(pool, values, context, frequency, groups, group_totals, r
             )
             for row in candidates
         ]
-    arms["reorder_only"] = replace(clean, pos, [clean[p] for p in pos[1:] + pos[:1]])
+    arms["reorder_only"] = ORDER_EDIT(context, clean)
     arms["members_and_reorder"] = replace(clean, pos, donors[1:] + donors[:1])
     return arms, candidates, predictions, len(feasible), scores
 

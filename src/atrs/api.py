@@ -72,18 +72,46 @@ class RandomTailEdit:
 
     def __call__(self, context: tuple[int, ...], ranking: list[int]) -> list[int]:
         rng = random.Random(f"{self.seed}:{context}")
-        # Band comparisons share the sampled replacement items for a given context.
-        position_rng = rng if self.__legacy_positions else random.Random(f"{self.seed}:{context}:positions")
         result = ranking[:self.k]
-        positions = [position for span, count in self.__position_ranges
-                     for position in position_rng.sample(span, count)]
+        positions = self._sample_positions(rng) if self.__legacy_positions else self.positions(context)
         items = rng.sample(ranking[self.k:self.pool_end], self.replacements)
         for position, item in zip(positions, items):
             result[position] = item
         return result
 
+    def _sample_positions(self, rng):
+        return [position for span, count in self.__position_ranges for position in rng.sample(span, count)]
+
+    def positions(self, context: tuple[int, ...]) -> list[int]:
+        """Return the exact positions used by this replacement policy."""
+        suffix = "" if self.__legacy_positions else ":positions"
+        return self._sample_positions(random.Random(f"{self.seed}:{context}{suffix}"))
+
     def edit_batch(self, contexts: list[tuple[int, ...]], rankings: list[list[int]]) -> list[list[int]]:
         return [self(context, ranking) for context, ranking in zip(contexts, rankings)]
+
+
+class TailOrderEdit:
+    """Cycle the items in the split's sorted positions, retaining every member."""
+
+    def __init__(self, split_edit: RandomTailEdit):
+        self.split_edit = split_edit
+        self.k = split_edit.k
+        self.pool_end = self.k
+        if split_edit.replacements < 2:
+            raise ValueError("cycling requires at least two positions")
+
+    def __call__(self, context: tuple[int, ...], ranking: Sequence[int]) -> list[int]:
+        if len(ranking) != self.k:
+            raise ValueError("cycling requires a complete ranked list")
+        positions = sorted(self.split_edit.positions(context))
+        result = list(ranking)
+        for dest, source in zip(positions, positions[1:] + positions[:1], strict=True):
+            result[dest] = ranking[source]
+        return result
+
+    def edit_batch(self, contexts: list[tuple[int, ...]], rankings: list[list[int]]) -> list[list[int]]:
+        return [self(context, ranking) for context, ranking in zip(contexts, rankings, strict=True)]
 
 
 class RankingOracle:

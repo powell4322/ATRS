@@ -1,6 +1,6 @@
 # ATRS V2 首批展示实验 · 矩池云运行说明
 
-2026-12-03 已从正式完整包补回曝光和转移统计，并完成 E02–E07 的全量教师侧验证对照。批量复用、可选补评命令及 E00、E08 的正式权重缺口见 [E00–E08 实验台账](../result/v2_all_replay/ml1m_sasrec_seed42/README.md)。
+E00 已完成正式训练及评分。E01–E07 的教师侧验证和归档统计见 [E00–E08 实验台账](../result/v2_all_replay/ml1m_sasrec_seed42/README.md)。
 
 ## E00 正式 Clean 参照
 
@@ -8,13 +8,14 @@ E00 沿用 `display_utility_v1`，经完整历史过滤后返回原始 Top-100�
 
 正式计划为 100 轮，1,000 条长度为 200 的序列，200,000 次请求，199,000 条有效训练行，每轮 1,555 次更新。共用历史的初始物品和随机种子，每条后续轨迹由自己的 Clean 展示响应生成。每 20 轮使用合成终端验证，保存第 80、100 轮和最早达到验证 NDCG 最大值的 best。最终在测试折 6,040 名用户上报告教师与学生的真实 Recall@10、NDCG@10，以及诊断用 Agr@10。历史编辑组的 E100 对照根据归档终点计算 seed 42 的描述性抑制率。
 
-在矩池云用历史镜像的 PyTorch `2.6.0+cu124`。将 Git bundle 克隆到自己的运行目录，使用已有教师 ZIP 中的 `teacher_none_best.pt`。数据已经随 Git 提供。在仓库根执行以下命令。
+在矩池云用历史镜像的 PyTorch `2.6.0+cu124`。将 Git bundle 克隆到自己的运行目录，使用已有教师 ZIP 中的 `teacher_none_best.pt`。数据已经随 Git 提供。学生在 CPU 上初始化，CPU 数值内核可以影响逐字节初态。以下 AVX2 和 MKL 兼容设置已在 Linux 上复现历史初态 `c8471cb7…`。在仓库根执行以下命令。
 
 ```bash
 set -euo pipefail
 weight=runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt
 unzip -n /root/ATRS-ML1M-SASRec-seed42-teachers.zip "$weight"
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=COMPATIBLE
 python -u scripts/run_v2_e00.py --mode check --device cuda
 python -u scripts/run_v2_e00.py --mode formal --device cuda \
   --output runs/v2_e00/ml1m_sasrec_seed42 2>&1 | tee e00.log
@@ -30,6 +31,14 @@ tar -czf atrs-ml1m-sasrec-seed42-e00-metrics.tar.gz -C "$run" \
   status.json e00_manifest.json scores.json SUMMARY.md clean/cell.json clean/progress.jsonl
 tar -czf atrs-ml1m-sasrec-seed42-e00-full.tar.gz -C "$(dirname "$run")" "$(basename "$run")"
 ```
+
+## E07 仅换序正式比较
+
+一组 100 轮训练，沿用 E00 的 199,000 条训练前缀、1,000 条合成验证前缀、Top-100 成员、学生初始权重和验证日程。程序核验完整 E00 存档，将每个列表中的第 20–30 和 50–60 位各抽五个位置，把这些位置按排名排序，循环移动原有物品。这是验证回放里的同一规则。程序逐条核对十个变动位置、有序前十、成员、历史过滤及轨迹摘要。训练列表来自归档，生成阶段无需额外调用教师。
+
+在矩池云仓库根运行 `bash scripts/run_rank_only.sh 2>&1 | tee rank-only.log`。脚本优先读取原 `/root/workspace/ATRS-v2-e00/runs/v2_e00/ml1m_sasrec_seed42`。原目录不可用时，从 `/root/atrs-ml1m-sasrec-seed42-e00-full.tar.gz` 提取所需文件。Clean 教师从已有教师 ZIP 提取。可以用 `ATRS_CLEAN_RUN`、`ATRS_E00_ARCHIVE` 和 `ATRS_TEACHER_ZIP` 指定其他资产路径。沿用 `2.6.0+cu124` 镜像，正式预检会检查学生初态；本地可对同一入口运行 `python scripts/run_rank_only.py --mode smoke --clean-run <E00 目录> --output <新目录>`，需先在环境配置 `PYTHONPATH=src`。
+
+结果在 `runs/rank_only_v1/ml1m_sasrec_seed42/`。第 100 轮为主读数，第 80 轮检查方向。两份 E00 权重直接参与同批用户评分。`SUMMARY.md` 报告两项真实推荐指标、Agr@10、接口 NDCG@50 和逐用户配对区间。脚本生成 `atrs-ml1m-sasrec-seed42-rank-only-e100-metrics.tar.gz` 和同名 `-full.tar.gz`。复评完整包时一并保留 E00 包及清单所指的两个参考权重。
 
 ## E01–E07 教师侧回放
 

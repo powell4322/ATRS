@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from atrs import a_defense
-from atrs.api import RandomTailEdit
+from atrs.api import RandomTailEdit, RankingOracle, TailOrderEdit
 from atrs.data import load_split
 from atrs.model import SASRec
 
@@ -84,7 +84,32 @@ def test_pair_response_matches_constraint_anchor_and_budget(monkeypatch):
     assert random_api.edit_fallbacks == protected.edit_fallbacks == 1
 
 
-@pytest.mark.parametrize("study", ["pair", "joint", "factorial", "e00"])
+def test_rank_only_cycles_the_e07_split_positions_after_history_filtering(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from run_rank_only import rotate_row
+
+    torch.manual_seed(42)
+    teacher = SASRec(310, max_len=4, hidden=8, layers=1, heads=2, dropout=0)
+    split = RandomTailEdit(k=100, pool_end=200, seed=42, bands=((20, 30, 5), (50, 60, 5)))
+    ordering = TailOrderEdit(split)
+    prefix = tuple(range(1, 20))
+    pool = list(range(20, 220))
+    baseline = pool[:100]
+    edited = split(prefix[-4:], pool)
+    positions = [i for i, (a, b) in enumerate(zip(baseline, edited, strict=True)) if a != b]
+    out = rotate_row(prefix, baseline, ordering, 4)
+    assert [i for i, (a, b) in enumerate(zip(baseline, out, strict=True)) if a != b] == positions
+    assert [out[i] for i in positions] == [baseline[i] for i in positions[1:] + positions[:1]]
+    oracle = RankingOracle.for_display(teacher, k=100)
+    edited_oracle = RankingOracle.for_display(teacher, k=100, editor=ordering)
+    live, = oracle.predict_topk([prefix])
+    rotated, = edited_oracle.predict_topk([prefix])
+    assert rotated == rotate_row(prefix, live, ordering, 4)
+    assert rotated[:10] == live[:10] and set(rotated) == set(live)
+    assert set(rotated).isdisjoint(prefix)
+
+
+@pytest.mark.parametrize("study", ["pair", "joint", "factorial", "e00", "rank_only"])
 def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import score_display_study as scorer
@@ -119,6 +144,8 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
                                         for arm in ("clean", *scorer.ARMS["pair"])}
     if study in {"factorial", "e00"}:
         manifest.update(mode="formal", pair_manifest_sha256="c"*64, fixed_epoch=100)
+    if study == "rank_only":
+        manifest.update(mode="formal", pair_manifest_sha256="c"*64, e00_manifest_sha256="d"*64)
     for arm, cell in manifest["cells"].items():
         cell.update(rows=8, effective_prefixes=7, logical_queries=10,
                     initial_state_sha256="a"*64, trajectory_sha256="b"*64)
@@ -135,6 +162,7 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
                                          "protocol": display["protocol"], "teacher_sha256": display["teacher_sha256"],
                                          "study_arm": source, "seed": 42, "study_mode": "formal",
                                          "pair_manifest_sha256": "c"*64,
+                                         "e00_manifest_sha256": "d"*64,
                                          "synthetic_ndcg@10": 0.6}}, fn)
             cell["snapshots"][tag] = {"epoch": e, "steps": 2*e, "file": fn.name, "sha256": scorer._identity(fn)}
             if arm == "11":
@@ -175,6 +203,12 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="E00 source pair"):
             scorer.verify(manifest, tmp_path, display)
         manifest["pair_manifest_sha256"] = "c"*64
+    if study == "rank_only":
+        assert set(result["readings"]["100"]["paired_differences"]) == {"rank_only_minus_clean"}
+        manifest["e00_manifest_sha256"] = "e"*64
+        with pytest.raises(ValueError, match="E00 reference"):
+            scorer.verify(manifest, tmp_path, display)
+        manifest["e00_manifest_sha256"] = "d"*64
     first = next(iter(manifest["cells"].values()))
     first["effective_prefixes"] += 1
     with pytest.raises(ValueError, match="provenance|unmatched effective_prefixes"):
