@@ -146,7 +146,7 @@ def main():
                 ),
             )
     else:
-        print("E00 display_utility_v1 Clean E100 checkpoint missing; legacy Clean is summarized separately.")
+        print("E00: pass --clean-snapshot for read-only scoring, or use scripts/run_v2_e00.py for training.")
     if args.factorial_manifest:
         manifest = json.loads(args.factorial_manifest.read_bytes())
         if manifest.get("study") != "factorial" or manifest.get("mode") != "formal":

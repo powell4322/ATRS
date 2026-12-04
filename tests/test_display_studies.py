@@ -61,6 +61,11 @@ def test_pair_response_matches_constraint_anchor_and_budget(monkeypatch):
     monkeypatch.setattr(a_defense, "choose_admissible", capture_choice)
     fallback = tuple(range(1, 122))
     display, fallback_clean = clean.predict_topk([prefix, fallback])
+    eligible = [item for item in range(1, 311) if item not in prefix]
+    with torch.no_grad():
+        scores = teacher.next_scores(torch.tensor([prefix[-teacher.max_len:]]))[0]
+    assert display == sorted(eligible, key=lambda item: (-float(scores[item]), item))[:100]
+    assert clean.edit_fallbacks == 0
     random, fallback_random = random_api.predict_topk([prefix, fallback])
     selected, fallback_selected = protected.predict_topk([prefix, fallback])
     assert len(seen["candidates"]) == 8
@@ -79,7 +84,7 @@ def test_pair_response_matches_constraint_anchor_and_budget(monkeypatch):
     assert random_api.edit_fallbacks == protected.edit_fallbacks == 1
 
 
-@pytest.mark.parametrize("study", ["pair", "joint", "factorial"])
+@pytest.mark.parametrize("study", ["pair", "joint", "factorial", "e00"])
 def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import score_display_study as scorer
@@ -112,7 +117,7 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
         manifest["mode"] = "formal"
         manifest["display_readings"] = {arm: {"metrics": metrics, "ordered_top10_matches_clean": 4}
                                         for arm in ("clean", *scorer.ARMS["pair"])}
-    if study == "factorial":
+    if study in {"factorial", "e00"}:
         manifest.update(mode="formal", pair_manifest_sha256="c"*64, fixed_epoch=100)
     for arm, cell in manifest["cells"].items():
         cell.update(rows=8, effective_prefixes=7, logical_queries=10,
@@ -164,6 +169,12 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="unchanged protected"):
             scorer.verify(manifest, tmp_path, display)
         source["arm"] = "constrained_a_plus_b"
+    if study == "e00":
+        assert set(result["readings"]["100"]["cells"]) == {"clean"}
+        manifest["pair_manifest_sha256"] = "d"*64
+        with pytest.raises(ValueError, match="E00 source pair"):
+            scorer.verify(manifest, tmp_path, display)
+        manifest["pair_manifest_sha256"] = "c"*64
     first = next(iter(manifest["cells"].values()))
     first["effective_prefixes"] += 1
     with pytest.raises(ValueError, match="provenance|unmatched effective_prefixes"):

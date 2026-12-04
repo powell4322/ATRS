@@ -2,6 +2,37 @@
 
 2026-12-03 已从正式完整包补回曝光和转移统计，并完成 E02–E07 的全量教师侧验证对照。批量复用、可选补评命令及 E00、E08 的正式权重缺口见 [E00–E08 实验台账](../result/v2_all_replay/ml1m_sasrec_seed42/README.md)。
 
+## E00 正式 Clean 参照
+
+E00 沿用 `display_utility_v1`，经完整历史过滤后返回原始 Top-100。它同历史随机 split、约束 A+B 共用展示接口、冻结教师和 DFME 训练组件。运行器校验正式配对清单、配置、数据、教师和学生初始化的 SHA-256。两组历史正式结果的清单和归档终点随 Git 提供。
+
+正式计划为 100 轮，1,000 条长度为 200 的序列，200,000 次请求，199,000 条有效训练行，每轮 1,555 次更新。共用历史的初始物品和随机种子，每条后续轨迹由自己的 Clean 展示响应生成。每 20 轮使用合成终端验证，保存第 80、100 轮和最早达到验证 NDCG 最大值的 best。最终在测试折 6,040 名用户上报告教师与学生的真实 Recall@10、NDCG@10，以及诊断用 Agr@10。历史编辑组的 E100 对照根据归档终点计算 seed 42 的描述性抑制率。
+
+在矩池云用历史镜像的 PyTorch `2.6.0+cu124`。将 Git bundle 克隆到自己的运行目录，使用已有教师 ZIP 中的 `teacher_none_best.pt`。数据已经随 Git 提供。在仓库根执行以下命令。
+
+```bash
+set -euo pipefail
+weight=runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt
+unzip -n /root/ATRS-ML1M-SASRec-seed42-teachers.zip "$weight"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+python -u scripts/run_v2_e00.py --mode check --device cuda
+python -u scripts/run_v2_e00.py --mode formal --device cuda \
+  --output runs/v2_e00/ml1m_sasrec_seed42 2>&1 | tee e00.log
+```
+
+预检退出码为零并打印 `E00 READY` 后才开始训练。运行目录的 `status.json` 从 `RUNNING` 更新至训练 `COMPLETED` 和最终 `EVALUATED`。故障会记录 `BLOCKED` 及错误。`e00_manifest.json` 记录冻结配置与训练产物，`scores.json` 和 `SUMMARY.md` 记录最终评分，`clean/progress.jsonl` 记录每轮损失、时间及合成验证，`clean/checkpoints` 保留快照。训练已有正式清单且评分尚未写出时，可将 `--mode formal` 改为 `--mode evaluate` 用原目录补评。复跑训练用新目录。
+
+评分完成后，从仓库根打包可下载的结果。给本地保留可复评的完整包时，可另外打包整个运行目录。
+
+```bash
+run=runs/v2_e00/ml1m_sasrec_seed42
+tar -czf atrs-ml1m-sasrec-seed42-e00-metrics.tar.gz -C "$run" \
+  status.json e00_manifest.json scores.json SUMMARY.md clean/cell.json clean/progress.jsonl
+tar -czf atrs-ml1m-sasrec-seed42-e00-full.tar.gz -C "$(dirname "$run")" "$(basename "$run")"
+```
+
+## E01–E07 教师侧回放
+
 本次运行回答一个可直接检验的问题。在同一真实用户、同一教师、同样十个供体的条件下，改变替换位置，会让多少真实目标掉出前 20、50 或 100？默认运行验证集，先看尾部效用和受影响的相邻边，再决定是否值得投入下一阶段的代理实验。
 
 | 条件 | 替换位置（从 1 计） | 主要读数 |

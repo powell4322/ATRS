@@ -13,7 +13,8 @@ from atrs.cli import _configuration, _configured_split, _identity, _load_teacher
 BASE = Path("result/display_utility_v1/ml1m_sasrec_seed42/result.json")
 CONFIG = Path("result/a_plus_b_dfme_100/ml1m_sasrec_seed42/config.json")
 METHODS = ("clean", "random_split", "a_plus_b", "constrained_a_plus_b")
-ARMS = {"pair": (METHODS[1], METHODS[3]), "joint": METHODS, "factorial": ("00", "01", "10", "11")}
+ARMS = {"pair": (METHODS[1], METHODS[3]), "joint": METHODS, "factorial": ("00", "01", "10", "11"),
+        "e00": ("clean",)}
 METRICS = ("recall@10", "ndcg@10", "agr_clean@10")
 DISPLAY_METRICS = ("recall@10", "ndcg@10", "ndcg@50")
 PAIR_ENDPOINTS = ("agr_clean@10", "ndcg@10")
@@ -28,6 +29,8 @@ def factorial_gate(pair_scores):
 
 
 def contrasts(study, values):
+    if study == "e00":
+        return {}
     if study == "factorial":
         a, b, c, d = (values[k] for k in ARMS[study])
         return {"trajectory_given_clean": c - a, "trajectory_given_protected": d - b,
@@ -124,11 +127,13 @@ def verify(manifest, base, display):
         raise ValueError("manifest disagrees with the frozen display protocol")
     if "mode" in manifest and manifest["mode"] != "formal":
         raise ValueError("the scorer requires formal snapshots")
-    formal_pair = study == "pair" and manifest.get("mode") == "formal"
+    if study == "e00" and (manifest.get("mode") != "formal" or not digest(manifest.get("pair_manifest_sha256"))):
+        raise ValueError("E00 requires formal snapshots and the source pair manifest digest")
+    formal_pair = study in {"pair", "e00"} and manifest.get("mode") == "formal"
     formal_factorial = study == "factorial" and manifest.get("mode") == "formal"
     if formal_factorial and (manifest.get("fixed_epoch") != 100 or not digest(manifest.get("pair_manifest_sha256"))):
         raise ValueError("formal factorial requires the paired provenance and the fixed epoch 100")
-    if formal_pair or "display_readings" in manifest:
+    if (study == "pair" and formal_pair) or "display_readings" in manifest:
         verify_display_regression(manifest["display_readings"], display, manifest.get("display_regression"))
     cells = manifest["cells"]
     headers = {}
@@ -188,6 +193,8 @@ def verify(manifest, base, display):
                         "rows", "effective_prefixes", "logical_queries", "trajectory_sha256",
                         "initial_state_sha256", "updates_per_epoch"))):
                 raise ValueError(f"formal provenance differs from {name}/{tag}")
+            if study == "e00" and meta.get("pair_manifest_sha256") != manifest["pair_manifest_sha256"]:
+                raise ValueError(f"snapshot provenance differs from the E00 source pair for {tag}")
             if formal_factorial and (
                     meta.get("study_mode") != "formal" or meta.get("seed") != display["seed"] or
                     epoch != manifest["fixed_epoch"] or snap["steps"] != epoch * cell["updates_per_epoch"] or
@@ -302,6 +309,40 @@ def factorial_summary(output):
     return "\n".join(lines) + "\n"
 
 
+def score_snapshots(manifest, base, cfg, split, teacher, device, *, tags=None, users=None, display=None):
+    users = sorted(split.users, key=lambda u: len(split.train[u])) if users is None else users
+    histories = [split.train[u] + [split.valid[u]] for u in users]
+    targets = [split.test[u] for u in users]
+    ref = heads(teacher, histories, device)
+    clean = user_metrics(ref, ref, targets).mean(0)
+    if display is not None and (
+            len(users) != display["test_users"] or
+            any(abs(clean[i].item() - display["methods"]["clean"]["metrics"][k]) > 1e-6
+                for i, k in enumerate(METRICS[:2]))):
+        raise ValueError("frozen Clean reference does not reproduce archived utility")
+    cache, readings = {}, {}
+    for tag in tags if tags is not None else expected_snapshots(manifest["study"]):
+        matched = {}
+        for arm, cell in manifest["cells"].items():
+            snap = cell["snapshots"][tag]
+            key = snap["sha256"]
+            if key not in cache:
+                path = base / snap["file"]
+                if _identity(path) != key:
+                    raise ValueError(f"snapshot SHA-256 mismatch for {arm}/{tag}")
+                payload = torch.load(path, map_location="cpu", weights_only=True)
+                model = _model(cfg, split.n_items)
+                if payload["model_config"] != model.config():
+                    raise ValueError(f"model configuration differs for {arm}/{tag}")
+                model.load_state_dict(payload["model"])
+                cache[key] = user_metrics(heads(model, histories, device), ref, targets)
+            matched[arm] = cache[key]
+        readings[tag] = {"cells": {arm: dict(zip(METRICS, raw.mean(0).tolist())) for arm, raw in matched.items()},
+                         "paired_differences": {k: report_delta(v)
+                                                for k, v in contrasts(manifest["study"], matched).items()}}
+    return len(users), dict(zip(METRICS[:2], clean[:2].tolist())), readings
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--study", choices=ARMS, required=True)
@@ -338,33 +379,10 @@ def main():
     teacher, teacher_path, _ = _load_teacher(cfg, split, "none", Path(cfg["run_root"]), args.device)
     if _identity(teacher_path) != display["teacher_sha256"] or split.source_sha256 != display["data_sha256"]:
         raise ValueError("teacher or dataset mismatch")
-    users = sorted(split.users, key=lambda u: len(split.train[u]))
-    histories = [split.train[u] + [split.valid[u]] for u in users]
-    targets = [split.test[u] for u in users]
-    ref = heads(teacher, histories, args.device)
-    clean = user_metrics(ref, ref, targets).mean(0)
-    if (len(users) != display["test_users"] or any(abs(clean[i].item() - display["methods"]["clean"]["metrics"][k]) > 1e-6
-                                                    for i, k in enumerate(METRICS[:2]))):
-        raise ValueError("frozen Clean reference does not reproduce archived utility")
-    cache, readings = {}, {}
-    for tag in expected_snapshots(args.study):
-        matched = {}
-        for arm, cell in manifest["cells"].items():
-            snap = cell["snapshots"][tag]
-            key = snap["sha256"]
-            if key not in cache:
-                payload = torch.load(args.manifest.parent / snap["file"], map_location="cpu", weights_only=True)
-                model = _model(cfg, split.n_items)
-                if payload["model_config"] != model.config():
-                    raise ValueError(f"model configuration differs for {arm}/{tag}")
-                model.load_state_dict(payload["model"])
-                raw = user_metrics(heads(model, histories, args.device), ref, targets)
-                cache[key] = raw
-            matched[arm] = cache[key]
-        readings[tag] = {"cells": {arm: dict(zip(METRICS, raw.mean(0).tolist())) for arm, raw in matched.items()},
-                         "paired_differences": {k: report_delta(v) for k, v in contrasts(args.study, matched).items()}}
+    users, _, readings = score_snapshots(manifest, args.manifest.parent, cfg, split, teacher, args.device,
+                                         display=display)
     output = {"study": args.study, "manifest_sha256": _identity(args.manifest), "inputs": manifest,
-              "users": len(users), "display": {k: row["metrics"] for k, row in display["methods"].items()},
+              "users": users, "display": {k: row["metrics"] for k, row in display["methods"].items()},
               "readings": readings}
     if "display_readings" in manifest:
         output["display"].update({k: row["metrics"] for k, row in manifest["display_readings"].items()})
