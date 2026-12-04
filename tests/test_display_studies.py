@@ -109,7 +109,26 @@ def test_rank_only_cycles_the_e07_split_positions_after_history_filtering(monkey
     assert set(rotated).isdisjoint(prefix)
 
 
-@pytest.mark.parametrize("study", ["pair", "joint", "factorial", "e00", "rank_only"])
+def test_cost_only_selects_the_same_candidate_as_e05(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from audit_v2_display import edit_stats
+    from replay_v2_controls import CostOnlyEdit, SPLIT_EDIT, split_candidates
+
+    pool = list(range(1, 201))
+    context = (212, 217, 223)
+    values = [200 - i for i in range(200)]
+    positions, _, _, _, candidates = split_candidates(context, pool)
+    costs = [edit_stats(pool[:100], row, dict(zip(pool, values, strict=True)))["tail_cost"] for row in candidates]
+    editor = CostOnlyEdit(SPLIT_EDIT)
+    selected, = editor.edit_scored_batch([context], [pool], torch.tensor([values]))
+    assert selected == candidates[min(range(8), key=costs.__getitem__)]
+    assert len(set(selected) - set(pool[:100])) == len(positions) == 10
+    assert selected[:10] == pool[:10]
+    assert editor.tail_audit["requests"] == 1
+    assert editor.tail_audit["selected_cost_violations"] == 0
+
+
+@pytest.mark.parametrize("study", ["pair", "joint", "factorial", "e00", "rank_only", "cost_only"])
 def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import score_display_study as scorer
@@ -144,7 +163,7 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
                                         for arm in ("clean", *scorer.ARMS["pair"])}
     if study in {"factorial", "e00"}:
         manifest.update(mode="formal", pair_manifest_sha256="c"*64, fixed_epoch=100)
-    if study == "rank_only":
+    if study in {"rank_only", "cost_only"}:
         manifest.update(mode="formal", pair_manifest_sha256="c"*64, e00_manifest_sha256="d"*64)
     for arm, cell in manifest["cells"].items():
         cell.update(rows=8, effective_prefixes=7, logical_queries=10,
@@ -203,8 +222,8 @@ def test_frozen_study_entrypoint(study, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="E00 source pair"):
             scorer.verify(manifest, tmp_path, display)
         manifest["pair_manifest_sha256"] = "c"*64
-    if study == "rank_only":
-        assert set(result["readings"]["100"]["paired_differences"]) == {"rank_only_minus_clean"}
+    if study in {"rank_only", "cost_only"}:
+        assert set(result["readings"]["100"]["paired_differences"]) == {f"{study}_minus_clean"}
         manifest["e00_manifest_sha256"] = "e"*64
         with pytest.raises(ValueError, match="E00 reference"):
             scorer.verify(manifest, tmp_path, display)

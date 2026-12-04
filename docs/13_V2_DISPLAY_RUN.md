@@ -40,6 +40,12 @@ tar -czf atrs-ml1m-sasrec-seed42-e00-full.tar.gz -C "$(dirname "$run")" "$(basen
 
 结果在 `runs/rank_only_v1/ml1m_sasrec_seed42/`。第 100 轮为主读数，第 80 轮检查方向。两份 E00 权重直接参与同批用户评分。`SUMMARY.md` 报告两项真实推荐指标、Agr@10、接口 NDCG@50 和逐用户配对区间。脚本生成 `atrs-ml1m-sasrec-seed42-rank-only-e100-metrics.tar.gz` 和同名 `-full.tar.gz`。复评完整包时一并保留 E00 包及清单所指的两个参考权重。
 
+## E05 仅低代价替换的续跑
+
+在另一个工作目录运行 `bash scripts/run_cost_only_after_rank.sh`。它等待 `atrs-rank-only` 退出，确认结果为 `EVALUATED`，再复用已经准备好的 E00 数据和冻结教师。仅运行这一组时，可用 `bash scripts/run_rank_only.sh cost_only`。沿用同样的 E00 轨迹、初态、100 轮日程与两个 split 区间。在每条固定前缀上从过滤历史后的第 101–200 位构造八个候选，选择教师尾部相关性代价最低的列表。候选和代价与 E05 验证回放一致。这样衡量成员替换造成的监督变化，后续前缀固定。
+
+结果写入 `runs/cost_only_v1/ml1m_sasrec_seed42/`，自动生成 `atrs-ml1m-sasrec-seed42-cost-only-e100-metrics.tar.gz` 和 `atrs-ml1m-sasrec-seed42-cost-only-e100-full.tar.gz`。第 100 轮是主结果，逐用户差值为仅低代价替换减 Clean。
+
 ## E01–E07 教师侧回放
 
 本次运行回答一个可直接检验的问题。在同一真实用户、同一教师、同样十个供体的条件下，改变替换位置，会让多少真实目标掉出前 20、50 或 100？默认运行验证集，先看尾部效用和受影响的相邻边，再决定是否值得投入下一阶段的代理实验。

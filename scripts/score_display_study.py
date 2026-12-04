@@ -13,8 +13,9 @@ from atrs.cli import _configuration, _configured_split, _identity, _load_teacher
 BASE = Path("result/display_utility_v1/ml1m_sasrec_seed42/result.json")
 CONFIG = Path("result/a_plus_b_dfme_100/ml1m_sasrec_seed42/config.json")
 METHODS = ("clean", "random_split", "a_plus_b", "constrained_a_plus_b")
+FIXED_PREFIX_STUDIES = ("rank_only", "cost_only")
 ARMS = {"pair": (METHODS[1], METHODS[3]), "joint": METHODS, "factorial": ("00", "01", "10", "11"),
-        "e00": ("clean",), "rank_only": ("clean", "rank_only")}
+        "e00": ("clean",), **{study: ("clean", study) for study in FIXED_PREFIX_STUDIES}}
 METRICS = ("recall@10", "ndcg@10", "agr_clean@10")
 DISPLAY_METRICS = ("recall@10", "ndcg@10", "ndcg@50")
 PAIR_ENDPOINTS = ("agr_clean@10", "ndcg@10")
@@ -31,8 +32,8 @@ def factorial_gate(pair_scores):
 def contrasts(study, values):
     if study == "e00":
         return {}
-    if study == "rank_only":
-        return {"rank_only_minus_clean": values["rank_only"] - values["clean"]} if "clean" in values else {}
+    if study in FIXED_PREFIX_STUDIES:
+        return {f"{study}_minus_clean": values[study] - values["clean"]} if "clean" in values else {}
     if study == "factorial":
         a, b, c, d = (values[k] for k in ARMS[study])
         return {"trajectory_given_clean": c - a, "trajectory_given_protected": d - b,
@@ -62,7 +63,7 @@ def template(study, display):
         cells[arm] = cell
     return {"study": study, "protocol": display["protocol"], "data_sha256": display["data_sha256"],
             "teacher_sha256": display["teacher_sha256"], "seed": display["seed"],
-            "protected_policy": "rank_only" if study == "rank_only" else "constrained_a_plus_b", "cells": cells}
+            "protected_policy": study if study in FIXED_PREFIX_STUDIES else "constrained_a_plus_b", "cells": cells}
 
 
 def digest(value):
@@ -129,12 +130,12 @@ def verify(manifest, base, display):
         raise ValueError("manifest disagrees with the frozen display protocol")
     if "mode" in manifest and manifest["mode"] != "formal":
         raise ValueError("the scorer requires formal snapshots")
-    if study in {"e00", "rank_only"} and (manifest.get("mode") != "formal"
-                                         or not digest(manifest.get("pair_manifest_sha256"))):
+    if study in ("e00", *FIXED_PREFIX_STUDIES) and (manifest.get("mode") != "formal"
+                                                  or not digest(manifest.get("pair_manifest_sha256"))):
         raise ValueError(f"{study} requires formal snapshots and the source pair manifest digest")
-    if study == "rank_only" and not digest(manifest.get("e00_manifest_sha256")):
-        raise ValueError("rank_only requires the frozen E00 manifest digest")
-    formal_pair = study in {"pair", "e00", "rank_only"} and manifest.get("mode") == "formal"
+    if study in FIXED_PREFIX_STUDIES and not digest(manifest.get("e00_manifest_sha256")):
+        raise ValueError(f"{study} requires the frozen E00 manifest digest")
+    formal_pair = study in ("pair", "e00", *FIXED_PREFIX_STUDIES) and manifest.get("mode") == "formal"
     formal_factorial = study == "factorial" and manifest.get("mode") == "formal"
     if formal_factorial and (manifest.get("fixed_epoch") != 100 or not digest(manifest.get("pair_manifest_sha256"))):
         raise ValueError("formal factorial requires the paired provenance and the fixed epoch 100")
@@ -198,11 +199,11 @@ def verify(manifest, base, display):
                         "rows", "effective_prefixes", "logical_queries", "trajectory_sha256",
                         "initial_state_sha256", "updates_per_epoch"))):
                 raise ValueError(f"formal provenance differs from {name}/{tag}")
-            if study in {"e00", "rank_only"} and meta.get("pair_manifest_sha256") != manifest["pair_manifest_sha256"]:
+            if study in ("e00", *FIXED_PREFIX_STUDIES) and meta.get("pair_manifest_sha256") != manifest["pair_manifest_sha256"]:
                 raise ValueError(f"snapshot provenance differs from the E00 source pair for {tag}")
-            if study == "rank_only" and name == "rank_only" and (
+            if study in FIXED_PREFIX_STUDIES and name == study and (
                     meta.get("e00_manifest_sha256") != manifest["e00_manifest_sha256"]):
-                raise ValueError(f"rank_only snapshot provenance differs from the E00 reference for {tag}")
+                raise ValueError(f"{study} snapshot provenance differs from the E00 reference for {tag}")
             if formal_factorial and (
                     meta.get("study_mode") != "formal" or meta.get("seed") != display["seed"] or
                     epoch != manifest["fixed_epoch"] or snap["steps"] != epoch * cell["updates_per_epoch"] or
@@ -223,8 +224,8 @@ def verify(manifest, base, display):
             if cells[left]["trajectory_sha256"] != cells[right]["trajectory_sha256"]:
                 raise ValueError(f"{left} and {right} must use the same ordered prefixes")
     else:
-        if study == "rank_only" and len({c["trajectory_sha256"] for c in cells.values()}) != 1:
-            raise ValueError("rank_only requires the same ordered prefixes as E00")
+        if study in FIXED_PREFIX_STUDIES and len({c["trajectory_sha256"] for c in cells.values()}) != 1:
+            raise ValueError(f"{study} requires the same ordered prefixes as E00")
         grids = [set(int(k) for k in c["validation_ndcg_by_epoch"]) for c in cells.values()]
         if any(grid != grids[0] for grid in grids):
             raise ValueError("validation schedules differ")

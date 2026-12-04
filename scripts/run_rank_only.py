@@ -1,4 +1,4 @@
-"""Train a rank-only comparison on the frozen E00 query prefixes and Top-100 lists."""
+"""Train one supervision control on the frozen E00 query prefixes."""
 from __future__ import annotations
 
 import argparse
@@ -15,12 +15,13 @@ from atrs.attacks import Sample
 from atrs.cli import _configuration, _configured_split, _identity, _load_teacher
 from atrs.training import git_commit
 from audit_v2_display import MANIFEST_SHA, metrics
+from replay_v2_controls import CostOnlyEdit
 from run_v2_e00 import ENDPOINTS, PAIR, checked_manifest, initial_state, matched_pair, status
-from score_display_study import BASE, CONFIG, DISPLAY_METRICS, METRICS, score_snapshots, set_display_precision, template, verify
+from score_display_study import BASE, CONFIG, DISPLAY_METRICS, FIXED_PREFIX_STUDIES, METRICS, score_snapshots, set_display_precision, template, verify
+from train_display_factorial import cross_rank, protected_prefixes
 from train_display_pair import PROTOCOL, archive_arm_data, fit_arm, write_json
 
 
-ARM = "rank_only"
 FROZEN_FIELDS = ("rows", "effective_prefixes", "logical_queries", "updates_per_epoch",
                  "terminal_rows", "trajectory_sha256")
 
@@ -66,86 +67,113 @@ def replay(path, editor, max_len, n_items, limit):
     return rows
 
 
-def compare_teacher(teacher, cfg, split, users, editor, device, frozen_metrics):
-    print(f"Teacher display | clean and rank_only | {len(users):,} users", flush=True)
+def compare_teacher(teacher, cfg, split, users, editor, device, frozen_metrics, arm):
+    print(f"Teacher display | clean and {arm} | {len(users):,} users", flush=True)
     histories = [tuple(split.train[u]) + (split.valid[u],) for u in users]
     oracle = RankingOracle.for_display(teacher, k=editor.k, device=device)
-    readings = {"clean": dict.fromkeys(DISPLAY_METRICS, 0.), ARM: dict.fromkeys(DISPLAY_METRICS, 0.)}
-    for user, prefix, clean in zip(users, histories, oracle.predict_topk(histories), strict=True):
-        rotated = rotate_row(prefix, clean, editor, cfg["model"]["max_len"])
+    clean_rows = oracle.predict_topk(histories)
+    edit_count = editor.split_edit.replacements
+    if arm == "rank_only":
+        changed_rows = [rotate_row(prefix, clean, editor, cfg["model"]["max_len"])
+                        for prefix, clean in zip(histories, clean_rows, strict=True)]
+    else:
+        edited = RankingOracle.for_display(teacher, k=editor.k, device=device, editor=editor)
+        editor.tail_audit.clear()
+        changed_rows = edited.predict_topk(histories)
+        if edited.edit_fallbacks or editor.tail_audit["selected_cost_violations"]:
+            raise ValueError("cost_only display fell back or exceeded candidate-zero cost")
+    readings = {"clean": dict.fromkeys(DISPLAY_METRICS, 0.), arm: dict.fromkeys(DISPLAY_METRICS, 0.)}
+    matches = 0
+    for user, clean, changed in zip(users, clean_rows, changed_rows, strict=True):
+        changed_members = len(set(changed) - set(clean))
+        matches += changed_members == 0
+        if (changed[:10] != clean[:10] or sum(a != b for a, b in zip(clean, changed, strict=True)) != edit_count
+                or (arm == "cost_only" and changed_members != edit_count)):
+            raise ValueError("display changed the ordered Top-10 or violated the editing budget")
         target = split.test[user]
-        for name, row in (("clean", clean), (ARM, rotated)):
+        for name, row in (("clean", clean), (arm, changed)):
             row_metrics = metrics(row.index(target) + 1 if target in row else 0)
             for key in DISPLAY_METRICS:
                 readings[name][key] += row_metrics[key] / len(users)
     if frozen_metrics is not None and any(abs(readings["clean"][k] - frozen_metrics[k]) > 1e-6 for k in DISPLAY_METRICS):
         raise ValueError("Clean teacher utility differs from the archived test reference")
-    return {"users": len(users), "ordered_top10_matches": len(users), "top100_members_match": len(users),
-            "positions_changed_per_list": editor.split_edit.replacements, "metrics": readings}
+    return {"users": len(users), "ordered_top10_matches": len(users), "top100_members_match": matches,
+            "positions_changed_per_list": edit_count, "metrics": readings}
 
 
-def train(root, clean_root, clean, source_sha, cfg, split, pair, display, editor, device, mode):
+def train(root, clean_root, clean, source_sha, cfg, split, pair, display, teacher, editor, device, mode, arm):
     formal = mode == "formal"
     settings = pair["dfme"].copy()
     fixed, every = pair["fixed_epochs"], pair["validation_every"]
     if not formal:
         settings.update(epochs=2, warmup_steps=0)
         fixed, every = [1, 2], 1
-    arm_dir = root / ARM
+    arm_dir = root / arm
     arm_dir.mkdir()
     limit = (None, None) if formal else (8, 4)
-    print("Replaying frozen E00 lists with the original split positions", flush=True)
-    samples, terminal = [replay(clean_root / "clean" / f"{name}.jsonl.gz", editor,
-                                cfg["model"]["max_len"], split.n_items, cap)
-                         for name, cap in zip(("queries", "terminal"), limit, strict=True)]
-    counts = {"requested_prefixes": len(samples) + len(terminal), "oracle_requests": 0,
-              "retained_samples": len(samples), "model_forward_calls": 0}
-    generation = archive_arm_data(arm_dir, samples, terminal, counts, 0, settings["batch_size"], None)
+    if arm == "rank_only":
+        print("Replaying frozen E00 lists with the original split positions", flush=True)
+        samples, terminal = [replay(clean_root / "clean" / f"{name}.jsonl.gz", editor,
+                                    cfg["model"]["max_len"], split.n_items, cap)
+                             for name, cap in zip(("queries", "terminal"), limit, strict=True)]
+        counts = {"requested_prefixes": len(samples) + len(terminal), "oracle_requests": 0,
+                  "retained_samples": len(samples), "model_forward_calls": 0}
+        fallbacks = 0
+    else:
+        prefixes = protected_prefixes(clean_root / "clean", clean, split.n_items, limits=limit)
+        samples, terminal, counts, fallbacks = cross_rank(arm, prefixes, teacher, cfg, editor, device,
+                                                          settings["generation_batch_size"])
+        if fallbacks:
+            raise ValueError("cost_only encountered an undersized candidate pool")
+    generation = archive_arm_data(arm_dir, samples, terminal, counts, fallbacks, settings["batch_size"], editor)
     if formal and any(generation[k] != clean[k] for k in FROZEN_FIELDS):
-        raise ValueError("rank_only replay changed E00 prefixes, training budget, or update count")
-    print(f"rank_only | {generation['rows']:,} rows | {generation['logical_queries']:,} frozen responses "
+        raise ValueError(f"{arm} replay changed E00 prefixes, training budget, or update count")
+    print(f"{arm} | {generation['rows']:,} rows | {generation['logical_queries']:,} frozen prefixes "
           f"| {generation['updates_per_epoch']:,} updates/epoch", flush=True)
     identity = {"display_protocol": PROTOCOL, "study_mode": mode, "data_sha256": pair["data_sha256"],
                 "teacher_sha256": pair["teacher_sha256"], "seed": pair["seed"], "device": device,
                 "pair_manifest_sha256": MANIFEST_SHA, "e00_manifest_sha256": source_sha}
-    cell = fit_arm(ARM, root, identity, split, cfg, device, settings, samples, terminal, generation, fixed, every)
-    cells = {ARM: cell}
+    cell = fit_arm(arm, root, identity, split, cfg, device, settings, samples, terminal, generation, fixed, every)
+    cells = {arm: cell}
     if formal:
         snapshots = {tag: {**snap, "file": Path(os.path.relpath(clean_root / snap["file"], root)).as_posix()}
                      for tag, snap in clean["snapshots"].items()}
         cells = {"clean": {**clean, "snapshots": snapshots}, **cells}
-    return {**template(ARM, display), "mode": mode, "cells": cells,
+    return {**template(arm, display), "mode": mode, "cells": cells,
             "e00_manifest_sha256": source_sha, "pair_manifest_sha256": MANIFEST_SHA, "git_commit": git_commit(),
             "dfme": settings, "fixed_epochs": fixed, "validation_every": every, "device": device,
-            "source_query_policy": "frozen_clean_prefixes_and_members", "edit_bands": cfg["random_tail_edit"]["bands"],
+            "source_query_policy": ("frozen_clean_prefixes_and_members" if arm == "rank_only" else "frozen_clean_prefixes"),
+            "edit_bands": cfg["random_tail_edit"]["bands"],
             "torch_version": str(torch.__version__)}
 
 
 def evaluate(root, manifest, cfg, split, teacher, editor, device, display):
     formal = manifest["mode"] == "formal"
+    arm = manifest["study"]
     users = sorted(split.users, key=lambda u: len(split.train[u]))
     users = users if formal else users[:16]
     teacher_rows = compare_teacher(teacher, cfg, split, users, editor, device,
-                                   display["methods"]["clean"]["metrics"] if formal else None)
+                                   display["methods"]["clean"]["metrics"] if formal else None, arm)
     tags = [*(str(epoch) for epoch in manifest["fixed_epochs"]), "best"]
     _, _, readings = score_snapshots(manifest, root, cfg, split, teacher, device, tags=tags,
                                      users=users, display=display if formal else None)
-    results = {"study": ARM, "mode": manifest["mode"], "seed": manifest["seed"], "device": device,
+    results = {"study": arm, "mode": manifest["mode"], "seed": manifest["seed"], "device": device,
                "users": len(users), "display": teacher_rows, "readings": readings,
-               "manifest_sha256": _identity(root / "rank_only_manifest.json")}
-    lines = ["# E07 仅换序 · 固定 Clean 前缀", "", f"{manifest['mode']} · {len(users):,} 名用户。", "",
+               "manifest_sha256": _identity(root / f"{arm}_manifest.json")}
+    label = "E07 仅换序" if arm == "rank_only" else "E05 仅低代价替换"
+    lines = [f"# {label} · 固定 Clean 前缀", "", f"{manifest['mode']} · {len(users):,} 名用户。", "",
              "| 选点 | 组别 | 实际轮次 | 代理 Recall@10 | 代理 NDCG@10 | Agr@10 | 接口 NDCG@50 |",
              "|---|---|---:|---:|---:|---:|---:|"]
     for tag in tags:
-        for arm, row in readings[tag]["cells"].items():
-            epoch = manifest["cells"][arm]["snapshots"][tag]["epoch"]
-            values = [row[key] for key in METRICS] + [teacher_rows["metrics"][arm]["ndcg@50"]]
-            lines.append(f"| {tag} | {arm} | {epoch} | " + " | ".join(f"{v:.6f}" for v in values) + " |")
+        for name, row in readings[tag]["cells"].items():
+            epoch = manifest["cells"][name]["snapshots"][tag]["epoch"]
+            values = [row[key] for key in METRICS] + [teacher_rows["metrics"][name]["ndcg@50"]]
+            lines.append(f"| {tag} | {name} | {epoch} | " + " | ".join(f"{v:.6f}" for v in values) + " |")
     if formal:
-        lines += ["", "第 100 轮为主读数。差值为仅换序减 Clean，单位为百分点。", "",
+        lines += ["", f"第 100 轮为主读数。差值为 {arm} 减 Clean，单位为百分点。", "",
                   "| 轮次 | Recall@10 差值 [95% 区间] | NDCG@10 差值 [95% 区间] |", "|---|---:|---:|"]
         for tag in ("100", "80"):
-            pairs = readings[tag]["paired_differences"]["rank_only_minus_clean"]
+            pairs = readings[tag]["paired_differences"][f"{arm}_minus_clean"]
             formatted = []
             for key in METRICS[:2]:
                 row = pairs[key]
@@ -165,7 +193,10 @@ def main():
     p.add_argument("--clean-run", type=Path, required=True)
     p.add_argument("--output", type=Path)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    p.add_argument("--policy", choices=FIXED_PREFIX_STUDIES, default="rank_only")
     args = p.parse_args()
+    arm = args.policy
+    log_name = "Rank-only" if arm == "rank_only" else "Cost-only"
     root = args.output
     if args.mode != "check" and root is None:
         p.error("--output is required outside check mode")
@@ -189,45 +220,46 @@ def main():
             raise ValueError("initialization differs from E00; use ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=COMPATIBLE")
         teacher, _, _ = _load_teacher(cfg, split, "none", Path(cfg["run_root"]), args.device)
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
-        p.exit(1, f"Rank-only BLOCKED | {exc}\n")
-    print(f"Rank-only {'SMOKE' if args.mode == 'smoke' else 'READY'} | frozen E00 assets verified", flush=True)
+        p.exit(1, f"{log_name} BLOCKED | {exc}\n")
+    print(f"{log_name} {'SMOKE' if args.mode == 'smoke' else 'READY'} | frozen E00 assets verified", flush=True)
     if args.mode == "check":
         return
 
-    editor = TailOrderEdit(RandomTailEdit(k=cfg["api"]["topk"], **cfg["random_tail_edit"]))
-    path = root / "rank_only_manifest.json"
+    split_editor = RandomTailEdit(k=cfg["api"]["topk"], **cfg["random_tail_edit"])
+    editor = TailOrderEdit(split_editor) if arm == "rank_only" else CostOnlyEdit(split_editor)
+    path = root / f"{arm}_manifest.json"
     if args.mode == "evaluate":
         manifest = json.loads(path.read_bytes())
     else:
         root.mkdir(parents=True)
-        status(root, "RUNNING", "RUNNING", "READY", experiment=ARM)
+        status(root, "RUNNING", "RUNNING", "READY", experiment=arm)
         try:
-            manifest = train(root, args.clean_run, clean, source_sha, cfg, split, pair, display, editor,
-                             args.device, args.mode)
+            manifest = train(root, args.clean_run, clean, source_sha, cfg, split, pair, display, teacher,
+                             editor, args.device, args.mode, arm)
             write_json(path, manifest)
         except Exception as exc:
-            status(root, "BLOCKED", "BLOCKED", "READY", experiment=ARM, error=str(exc))
+            status(root, "BLOCKED", "BLOCKED", "READY", experiment=arm, error=str(exc))
             raise
     if (root / "scores.json").exists() or (root / "SUMMARY.md").exists():
         p.error("scoring output already exists")
-    status(root, "COMPLETED", "COMPLETED", "RUNNING", experiment=ARM)
+    status(root, "COMPLETED", "COMPLETED", "RUNNING", experiment=arm)
     try:
         if args.mode in {"formal", "evaluate"}:
-            if (manifest["study"] != ARM or manifest["e00_manifest_sha256"] != source_sha
+            if (manifest["study"] != arm or manifest["e00_manifest_sha256"] != source_sha
                     or manifest["mode"] != "formal"):
-                raise ValueError("scoring requires the formal rank_only manifest and the same frozen E00 inputs")
+                raise ValueError(f"scoring requires the formal {arm} manifest and the same frozen E00 inputs")
             verify(manifest, root, display)
-            cell, baseline = (manifest["cells"][name] for name in (ARM, "clean"))
+            cell, baseline = (manifest["cells"][name] for name in (arm, "clean"))
             if (any(cell[k] != clean[k] for k in (*FROZEN_FIELDS, "initial_state_sha256"))
                     or any(snap["sha256"] != clean["snapshots"][tag]["sha256"]
                            for tag, snap in baseline["snapshots"].items())):
-                raise ValueError("formal rank_only differs from the E00 trajectory, budget, or reference snapshots")
+                raise ValueError(f"formal {arm} differs from the E00 trajectory, budget, or reference snapshots")
         evaluate(root, manifest, cfg, split, teacher, editor, args.device, display)
     except Exception as exc:
-        status(root, "BLOCKED", "COMPLETED", "BLOCKED", experiment=ARM, error=str(exc))
+        status(root, "BLOCKED", "COMPLETED", "BLOCKED", experiment=arm, error=str(exc))
         raise
-    status(root, "EVALUATED", "COMPLETED", "EVALUATED", experiment=ARM)
-    print(f"Rank-only EVALUATED | {root / 'SUMMARY.md'}", flush=True)
+    status(root, "EVALUATED", "COMPLETED", "EVALUATED", experiment=arm)
+    print(f"{log_name} EVALUATED | {root / 'SUMMARY.md'}", flush=True)
 
 
 if __name__ == "__main__":

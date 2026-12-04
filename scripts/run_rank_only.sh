@@ -5,14 +5,20 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=COMPATIBLE
 
+policy=${1:-rank_only}
+if (($# > 1)) || [[ "$policy" != rank_only && "$policy" != cost_only ]]; then
+    printf 'Usage: bash scripts/run_rank_only.sh [rank_only|cost_only]\n' >&2
+    exit 2
+fi
 python_bin=${ATRS_PYTHON:-python}
 teacher_zip=${ATRS_TEACHER_ZIP:-/root/ATRS-ML1M-SASRec-seed42-teachers.zip}
 weight=runs/gro_first/ml1m_sasrec_seed42/checkpoints/teacher_none_best.pt
-run=runs/rank_only_v1/ml1m_sasrec_seed42
+run="runs/${policy}_v1/ml1m_sasrec_seed42"
+manifest="$run/${policy}_manifest.json"
 archive=${ATRS_E00_ARCHIVE:-/root/atrs-ml1m-sasrec-seed42-e00-full.tar.gz}
 clean_run=${ATRS_CLEAN_RUN:-/root/workspace/ATRS-v2-e00/runs/v2_e00/ml1m_sasrec_seed42}
-metrics=atrs-ml1m-sasrec-seed42-rank-only-e100-metrics.tar.gz
-full=atrs-ml1m-sasrec-seed42-rank-only-e100-full.tar.gz
+metrics="atrs-ml1m-sasrec-seed42-${policy//_/-}-e100-metrics.tar.gz"
+full="atrs-ml1m-sasrec-seed42-${policy//_/-}-e100-full.tar.gz"
 
 if [[ ! -s "$weight" ]]; then
     unzip -n "$teacher_zip" "$weight"
@@ -31,17 +37,17 @@ if [[ ! -s "$clean_run/clean/queries.jsonl.gz" ]]; then
     fi
 fi
 
-if [[ ! -s "$run/rank_only_manifest.json" ]]; then
-    "$python_bin" -u scripts/run_rank_only.py --mode check --device cuda --clean-run "$clean_run"
-    "$python_bin" -u scripts/run_rank_only.py --mode formal --device cuda --clean-run "$clean_run" --output "$run"
+if [[ ! -s "$manifest" ]]; then
+    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode check --device cuda --clean-run "$clean_run"
+    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode formal --device cuda --clean-run "$clean_run" --output "$run"
 elif [[ ! -s "$run/scores.json" && ! -s "$run/SUMMARY.md" ]]; then
-    "$python_bin" -u scripts/run_rank_only.py --mode evaluate --device cuda --clean-run "$clean_run" --output "$run"
+    "$python_bin" -u scripts/run_rank_only.py --policy "$policy" --mode evaluate --device cuda --clean-run "$clean_run" --output "$run"
 fi
 
 "$python_bin" -c 'import json, sys; assert json.load(open(sys.argv[1]))["status"] == "EVALUATED"' "$run/status.json"
-tar -czf "$metrics.part" -C "$run" SUMMARY.md scores.json status.json rank_only_manifest.json \
-    rank_only/cell.json rank_only/progress.jsonl
+tar -czf "$metrics.part" -C "$run" SUMMARY.md scores.json status.json "${policy}_manifest.json" \
+    "$policy/cell.json" "$policy/progress.jsonl"
 mv -- "$metrics.part" "$metrics"
 tar -czf "$full.part" -C "$(dirname "$run")" "$(basename "$run")"
 mv -- "$full.part" "$full"
-printf 'Rank-only results\n%s\n%s\n%s\n' "$PWD/$run/SUMMARY.md" "$PWD/$metrics" "$PWD/$full"
+printf '%s results\n%s\n%s\n%s\n' "$policy" "$PWD/$run/SUMMARY.md" "$PWD/$metrics" "$PWD/$full"

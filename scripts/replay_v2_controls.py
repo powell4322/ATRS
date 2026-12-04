@@ -40,16 +40,56 @@ def midranks(values):
     return [1 + ordered.index(x) + (ordered.count(x) - 1) / 2 for x in values]
 
 
+def split_candidates(context, pool, split_edit=SPLIT_EDIT):
+    clean = pool[:split_edit.k]
+    split = split_edit(context, pool)
+    pos = sorted(split_edit.positions(context))
+    donors = [split[i] for i in pos]
+    rng = random.Random(f"v2_controls:{split_edit.seed}:{context}")
+    more = rng.sample([i for i in range(19, 60) if i not in pos], 20)
+    extras = rng.sample([x for x in pool[split_edit.k:] if x not in donors], 20)
+    candidates = [split] + [replace(clean, pos, rng.sample(pool[split_edit.k:], len(pos))) for _ in range(7)]
+    return pos, donors, more, extras, candidates
+
+
+def candidate_costs(clean, candidates, positions, scores):
+    span = max(scores.values()) - min(scores.values())
+    if not span:
+        return [0.] * len(candidates)
+    return [sum((scores[clean[i]] - scores[row[i]]) / math.log2(i + 2) for i in positions)
+            / (len(positions) * span) for row in candidates]
+
+
+class CostOnlyEdit:
+    """Choose the lowest teacher tail cost among the eight E05 candidates."""
+
+    tail_cost_constraint = True
+
+    def __init__(self, split_edit):
+        self.split_edit = split_edit
+        self.k = split_edit.k
+        self.pool_end = split_edit.pool_end
+        self.tail_audit = Counter()
+
+    def edit_scored_batch(self, contexts, pools, values):
+        output = []
+        for context, pool, scores in zip(contexts, pools, values.tolist(), strict=True):
+            positions, _, _, _, candidates = split_candidates(context, pool, self.split_edit)
+            costs = candidate_costs(pool[:self.k], candidates, positions, dict(zip(pool, scores, strict=True)))
+            selected = min(range(len(costs)), key=costs.__getitem__)
+            self.tail_audit["requests"] += 1
+            self.tail_audit["strictly_lower_than_candidate_zero"] += costs[selected] < costs[0]
+            self.tail_audit["selected_cost_violations"] += costs[selected] > costs[0]
+            output.append(candidates[selected])
+        return output
+
+
 def candidate_controls(pool, values, context, frequency, groups, group_totals, recent):
     context = tuple(context)
     clean = pool[:100]
     scores = dict(zip(pool, values, strict=True))
-    split = SPLIT_EDIT(context, pool)
-    pos = [i for i in range(100) if split[i] != clean[i]]
-    donors = [split[i] for i in pos]
-    rng = random.Random(f"v2_controls:42:{context}")
-    more = rng.sample([i for i in range(19, 60) if i not in pos], 20)
-    extras = rng.sample([x for x in pool[100:] if x not in donors], 20)
+    pos, donors, more, extras, candidates = split_candidates(context, pool)
+    split = candidates[0]
     all_pos, all_items = pos + more, donors + extras
     arms = {
         "clean": clean,
@@ -62,8 +102,7 @@ def candidate_controls(pool, values, context, frequency, groups, group_totals, r
     for n in (20, 30):
         arms[f"budget_{n}"] = replace(clean, all_pos[:n], all_items[:n])
 
-    candidates = [split] + [replace(clean, pos, rng.sample(pool[100:], 10)) for _ in range(7)]
-    costs = [edit_stats(clean, row, scores)["tail_cost"] for row in candidates]
+    costs = candidate_costs(clean, candidates, pos, scores)
     hot = [sum(math.log1p(frequency[row[p]]) for p in pos) for row in candidates]
     feasible = [i for i, cost in enumerate(costs) if cost <= costs[0]]
     arms.update(

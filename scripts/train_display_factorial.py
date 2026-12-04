@@ -5,6 +5,7 @@ import argparse
 import gzip
 import json
 import shutil
+from itertools import islice
 from pathlib import Path
 
 import torch
@@ -17,15 +18,17 @@ from score_display_study import BASE, CONFIG, factorial_gate, set_display_precis
 from train_display_pair import archive_arm_data, fit_arm, generate_arm, write_json
 
 
-def protected_prefixes(base, cell, n_items):
+def protected_prefixes(base, cell, n_items, limits=(None, None)):
     item_ids = tuple(range(n_items + 1))
     batches = []
-    for filename, field in (("queries", "queries_sha256"), ("terminal", "terminal_sha256")):
+    files = (("queries", "queries_sha256"), ("terminal", "terminal_sha256"))
+    for (filename, field), limit in zip(files, limits, strict=True):
         path = base / f"{filename}.jsonl.gz"
         if _identity(path) != cell[field]:
             raise ValueError(f"paired query archive failed its hash check: {path}")
         with gzip.open(path, "rt", encoding="utf-8") as stream:
-            batches.append([tuple(item_ids[item] for item in json.loads(line)["prefix"]) for line in stream])
+            batches.append([tuple(item_ids[item] for item in json.loads(line)["prefix"])
+                            for line in islice(stream, limit)])
     return batches
 
 
