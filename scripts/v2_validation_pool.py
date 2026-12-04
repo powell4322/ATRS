@@ -24,7 +24,7 @@ def validation_pools(split, device):
     model = SASRec(**saved["model_config"])
     model.load_state_dict(saved["model"])
     tap = FrozenPool()
-    api = RankingOracle(model, editor=tap, cache=False, device=device, batch_size=64, exclude_history=True)
+    api = RankingOracle.for_display(model, editor=tap, device=device)
     rows = []
     users = sorted(split.users, key=lambda u: len(split.train[u]))
     for start in range(0, len(users), 64):

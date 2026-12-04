@@ -87,6 +87,13 @@ class RandomTailEdit:
 
 
 class RankingOracle:
+    @classmethod
+    def for_display(cls, model, *, k: int = 100, batch_size: int = 64, cache: bool = False,
+                    device: str = "cpu", editor: RankingEditor | None = None) -> RankingOracle:
+        """Build a history-filtered display. Pass no editor for Clean."""
+        return cls(model, k=k, batch_size=batch_size, cache=cache, device=device,
+                   editor=editor, exclude_history=True)
+
     def __init__(self, model, *, k: int = 100, max_requests: int | None = None,
                  batch_size: int = 128, cache: bool = True, device: str = "cpu",
                  editor: RankingEditor | None = None, exclude_history: bool = False):
@@ -94,7 +101,7 @@ class RankingOracle:
             raise ValueError("k must be in 1..n_items")
         if batch_size < 1 or (max_requests is not None and max_requests < 0):
             raise ValueError("batch_size must be positive and max_requests nonnegative")
-        if editor is not None and (editor.k != k or editor.pool_end > model.n_items):
+        if editor is not None and (editor.k != k or not k <= editor.pool_end <= model.n_items):
             raise ValueError("the editor must match the API width and fit the item catalog")
         self.__model = model.to(device).eval()
         for parameter in self.__model.parameters():
@@ -148,7 +155,7 @@ class RankingOracle:
                         counts = [self.__model.n_items - len(set(key)) for key in part]
                         editable = [i for i, count in enumerate(counts) if count >= self.__rank_pool_size]
                         self.edit_fallbacks += len(part) - len(editable)
-                        edits = [rows[i] for i in editable]
+                        edits = [rows[i].copy() for i in editable]
                         if editable:
                             score_editor = getattr(self.__editor, "edit_scored_batch", None)
                             if score_editor is not None:
@@ -156,7 +163,12 @@ class RankingOracle:
                                 edited = score_editor([contexts[i] for i in editable], edits, pool_scores)
                             else:
                                 edited = self.__editor.edit_batch([contexts[i] for i in editable], edits)
+                            if len(edited) != len(editable):
+                                raise ValueError("display editor returned a different batch size")
                             for i, row in zip(editable, edited):
+                                if (len(row) != self.k or any(type(item) is not int for item in row)
+                                        or len(set(row)) != self.k or not set(row).issubset(rows[i])):
+                                    raise ValueError("display editor must return unique IDs from the eligible pool")
                                 rows[i] = row
                         rows = [row[:min(self.k, count)] for row, count in zip(rows, counts)]
                     else:

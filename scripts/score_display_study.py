@@ -214,7 +214,7 @@ def verify(manifest, base, display):
 
 
 def heads(model, histories, device):
-    oracle = RankingOracle(model, k=10, batch_size=64, cache=False, exclude_history=True, device=device)
+    oracle = RankingOracle.for_display(model, k=10, device=device)
     return oracle.predict_topk(histories)
 
 

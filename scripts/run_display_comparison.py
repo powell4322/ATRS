@@ -73,8 +73,8 @@ def display_editors(teacher, split, config, device, table):
 
 
 def display_oracle(teacher, config, editor, *, device, batch_size, cache=False):
-    return RankingOracle(teacher, k=config["api"]["topk"], batch_size=batch_size, cache=cache,
-                         device=device, editor=editor, exclude_history=True)
+    return RankingOracle.for_display(teacher, k=config["api"]["topk"], batch_size=batch_size,
+                                     cache=cache, device=device, editor=editor)
 
 
 def main():

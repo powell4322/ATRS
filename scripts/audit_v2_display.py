@@ -175,12 +175,10 @@ def clean_snapshot(path, teacher, split, users, args):
     options = {
         "k": 10,
         "batch_size": args.batch_size,
-        "cache": False,
-        "exclude_history": True,
         "device": args.device,
     }
-    reference = RankingOracle(teacher, **options)
-    frozen = RankingOracle(student, **options)
+    reference = RankingOracle.for_display(teacher, **options)
+    frozen = RankingOracle.for_display(student, **options)
     total = Counter()
     for start in range(0, len(users), args.batch_size):
         batch = users[start : start + args.batch_size]
@@ -202,13 +200,11 @@ def clean_snapshot(path, teacher, split, users, args):
 
 def replay(model, split, groups, users, args):
     collector = FrozenPool()
-    oracle = RankingOracle(
+    oracle = RankingOracle.for_display(
         model,
         editor=collector,
         device=args.device,
-        cache=False,
         batch_size=args.batch_size,
-        exclude_history=True,
     )
     editors = {
         name: RandomTailEdit(k=100, pool_end=200, seed=42, bands=bands) for name, bands in BANDS.items()

@@ -102,8 +102,31 @@ def test_display_oracle_filters_full_history_before_sending_scores_to_editor():
             assert scores.tolist() == [[5., 4., 3.]]
             return [[5, 3]]
 
-    oracle = RankingOracle(DeterministicTeacher(), k=2, editor=ScoredEditor(), exclude_history=True)
-    assert oracle.predict_topk([[6, 2, 1, 2, 1, 2], [1, 2, 3, 4, 5]]) == [[5, 3], [6]]
+    histories = [[6, 2, 1, 2, 1, 2], [1, 2, 3, 4, 5]]
+    clean = RankingOracle.for_display(DeterministicTeacher(), k=2)
+    edited = RankingOracle.for_display(DeterministicTeacher(), k=2, editor=ScoredEditor())
+    assert clean.predict_topk(histories) == [[5, 4], [6]]
+    assert edited.predict_topk(histories) == [[5, 3], [6]]
+    assert edited.edit_fallbacks == 1
+
+
+@pytest.mark.parametrize(("invalid", "message"), [
+    ([], "batch size"),
+    ([[5]], "unique IDs"),
+    ([[5, 5]], "unique IDs"),
+    ([[5, 6]], "eligible pool"),
+])
+def test_display_rejects_invalid_editor_output(invalid, message):
+    class InvalidEditor:
+        k, pool_end = 2, 3
+
+        def edit_batch(self, contexts, rankings):
+            rankings[0][0] = 6
+            return invalid
+
+    oracle = RankingOracle.for_display(DeterministicTeacher(), k=2, editor=InvalidEditor())
+    with pytest.raises(ValueError, match=message):
+        oracle.predict_topk([[6]])
 
 
 def test_tail_constraint_rejects_more_costly_candidate_and_handles_flat_range():
