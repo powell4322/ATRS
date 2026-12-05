@@ -170,6 +170,8 @@ class RankingOracle:
                     width = min(width, max(map(len, part)))
                 inputs = torch.tensor([left_pad(key, width) for key in part], device=self.device)
                 scores = self.__model.next_scores(inputs)[:, 1:]
+                catalog_ranks = (catalog_rank_indices(scores)
+                                 if getattr(self.__editor, "requires_catalog_ranks", False) else None)
                 if self.exclude_history:
                     blocked = [(row, item - 1) for row, key in enumerate(part) for item in set(key)]
                     row_indices, item_indices = zip(*blocked)
@@ -188,7 +190,12 @@ class RankingOracle:
                             score_editor = getattr(self.__editor, "edit_scored_batch", None)
                             if score_editor is not None:
                                 pool_scores = scores.gather(1, ranked)[editable]
-                                edited = score_editor([contexts[i] for i in editable], edits, pool_scores)
+                                edit_contexts = [contexts[i] for i in editable]
+                                if catalog_ranks is None:
+                                    edited = score_editor(edit_contexts, edits, pool_scores)
+                                else:
+                                    pool_ranks = catalog_ranks.gather(1, ranked)[editable]
+                                    edited = self.__editor.edit_ranked_batch(edit_contexts, edits, pool_scores, pool_ranks)
                             else:
                                 edited = self.__editor.edit_batch([contexts[i] for i in editable], edits)
                             if len(edited) != len(editable):
@@ -223,3 +230,10 @@ class RankingOracle:
 
     def counters(self) -> dict:
         return asdict(self.counts)
+
+
+def catalog_rank_indices(scores: torch.Tensor) -> torch.Tensor:
+    """Zero-based unmasked catalog ranks with the same item-ID tie break as display."""
+    ordered = torch.argsort(scores, dim=1, descending=True, stable=True)
+    positions = torch.arange(scores.shape[1], device=scores.device).expand_as(ordered)
+    return torch.empty_like(ordered).scatter_(1, ordered, positions)

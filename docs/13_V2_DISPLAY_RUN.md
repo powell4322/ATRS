@@ -1,5 +1,11 @@
 # ATRS V2 首批展示实验 · 矩池云运行说明
 
+## V3 五组过夜队列
+
+`bash scripts/run_v3.sh <references目录> <教师ZIP>` 按 M10、C-only、A-Pers+C、B-Stable+C、A+B+C 顺序运行。五组共用 ML-1M、SASRec、seed 42、10 项编辑预算和 100 轮日程。M10 使用已归档的随机轨迹与 Clean 监督。其余四组各自续写。A-Pers 的全局排名先验从 2,048 个不同训练用户各采一条训练前缀估计，校准与当前请求都使用过滤前的全目录排名。候选和外部响应仍在完整历史过滤后构造。C-only 在效用可行候选中以独立随机流均匀选择，B-Stable 使用 E01 的五组热度 TV，联合策略用候选零限制代价和 TV，再按 A-Pers 选表。
+
+启动时自动预检，单组预检失败或运行失败会写明原因。重跑原命令会复用已评分组及完成训练的权重。中断在轮次内的单组从头开始，旧目录保留为 `.partial-*`。结果在 `runs/v3_ml1m_sasrec_seed42/SUMMARY.md`，正式报告同步写入 `docs/ATRS_V3_ACCEPTANCE.md`。轻量指标包 `atrs-v3-ml1m-sasrec-seed42-metrics.tar.gz` 用于验收，完整包保留权重、逐用户读数和查询记录。预计五组纯训练约 11 小时 40 分，还需计入候选生成、评分和归档。
+
 E00 已完成正式训练及评分。E01–E07 的教师侧验证和归档统计见 [E00–E08 实验台账](../result/v2_all_replay/ml1m_sasrec_seed42/README.md)。
 
 ## E00 正式 Clean 参照
